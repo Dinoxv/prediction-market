@@ -12,12 +12,14 @@ import {
 
 import {
   appendLivePriceTransition,
-  buildLiveSeriesIdleResetData,
   extractLivePriceUpdates,
   isSnapshotMessage,
   keepWithinLiveWindow,
+  livePriceFeedKey,
   LIVE_IDLE_RECOVERY_DISPLAY_MS,
   LIVE_DATA_RETENTION_MS,
+  LIVE_PRICE_TRANSITION_MS,
+  LIVE_WINDOW_MS,
   MAX_POINTS,
   normalizeLiveChartPrice,
   resolveLiveSeriesIdleRecoverySpan,
@@ -29,7 +31,8 @@ import {
 
 interface UseLiveSeriesWebSocketOptions {
   topic: string
-  eventType: string
+  provider: string | null
+  windowSeconds: number | null
   eventEndTimestamp: number | null
   subscriptionSymbol: string
   isLiveView: boolean
@@ -42,17 +45,22 @@ interface LiveSeriesIdleRecovery {
 
 export function useLiveSeriesWebSocket({
   topic,
-  eventType,
+  provider,
+  windowSeconds,
   eventEndTimestamp,
   subscriptionSymbol,
   isLiveView,
 }: UseLiveSeriesWebSocketOptions) {
   const { wsLiveDataUrl } = usePublicRuntimeConfig()
   const wsUrl = wsLiveDataUrl
+  const storageKey = livePriceFeedKey({ topic, provider, window_seconds: windowSeconds })
   const eventEndTimestampRef = useRef(eventEndTimestamp)
   const [data, setData] = useState<DataPoint[]>([])
+  const [feedUnavailable, setFeedUnavailable] = useState(false)
+  const [marketStatus, setMarketStatus] = useState<'open' | 'closed' | 'unknown' | null>(null)
   const [idleRecovery, setIdleRecovery] = useState<LiveSeriesIdleRecovery | null>(null)
   const [idleRecoveryVersion, setIdleRecoveryVersion] = useState(0)
+  const [resumedAtTimestamp, setResumedAtTimestamp] = useState<number | null>(null)
   const [status, setStatus] = useState<'connecting' | 'live' | 'offline'>(() => (wsUrl ? 'connecting' : 'offline'))
 
   useEffect(
@@ -76,6 +84,8 @@ export function useLiveSeriesWebSocket({
 
       let isActive = true
       let ws: WebSocket | null = null
+      let lastSequence: number | null = null
+      let subscriptionRejected = false
       let previousPriceMessageTimestamp: number | null = null
       let lastMessageArrivalTimestamp: number | null = null
       let latestKnownPrice: number | null = null
@@ -84,6 +94,9 @@ export function useLiveSeriesWebSocket({
       let idleRecoveryUntilTimestamp: number | null = null
       let idleRecoveryVersion = 0
       let idleRecoveryClearTimeout: number | null = null
+      let pendingRecoveryUpdate: { price: number; timestamp: number } | null = null
+      let recoveryLatestSourceTimestamp: number | null = null
+      let lastRecoveredSourceTimestamp: number | null = null
 
       function clearIdleRecoveryTimer() {
         if (idleRecoveryClearTimeout == null) {
@@ -106,22 +119,37 @@ export function useLiveSeriesWebSocket({
         idleRecoveryClearTimeout = window.setTimeout(() => {
           idleRecoveryClearTimeout = null
           idleRecoveryUntilTimestamp = null
+          if (pendingRecoveryUpdate != null) {
+            const update = pendingRecoveryUpdate
+            pendingRecoveryUpdate = null
+            const timestamp = Date.now()
+            setData((prev) =>
+              appendLivePriceTransition(
+                keepWithinLiveWindow(prev, timestamp - LIVE_DATA_RETENTION_MS),
+                update.price,
+                timestamp,
+              ),
+            )
+            writePersistedLivePrice(storageKey, subscriptionSymbol, update.price, update.timestamp)
+          }
+          lastRecoveredSourceTimestamp = recoveryLatestSourceTimestamp
+          recoveryLatestSourceTimestamp = null
           setIdleRecovery(null)
         }, LIVE_IDLE_RECOVERY_DISPLAY_MS)
       }
 
       function buildSubscriptionPayload(action: 'subscribe' | 'unsubscribe') {
-        const filters = JSON.stringify({
-          symbol: subscriptionSymbol,
-        })
-
         return JSON.stringify({
-          action,
+          op: action,
+          rid: 'live-price',
           subscriptions: [
             {
-              topic,
-              type: eventType,
-              filters,
+              channel: topic,
+              filter: {
+                symbol: subscriptionSymbol,
+                ...(provider ? { provider } : {}),
+                ...(windowSeconds != null ? { window_seconds: windowSeconds } : {}),
+              },
             },
           ],
         })
@@ -131,6 +159,9 @@ export function useLiveSeriesWebSocket({
         if (ws !== socket) {
           return
         }
+        lastSequence = null
+        setFeedUnavailable(false)
+        setMarketStatus(null)
         reconnectController?.markConnected()
         heartbeatController?.markOpen(socket)
         setStatus('connecting')
@@ -143,6 +174,11 @@ export function useLiveSeriesWebSocket({
         }
         const arrivalTimestamp = Date.now()
 
+        if (document.hidden) {
+          heartbeatController?.markActivity(socket, arrivalTimestamp)
+          return
+        }
+
         let payload: any
         try {
           payload = JSON.parse(eventMessage.data)
@@ -150,8 +186,64 @@ export function useLiveSeriesWebSocket({
           return
         }
 
+        if (payload.op === 'pong') {
+          heartbeatController?.markActivity(socket, arrivalTimestamp)
+          return
+        }
+        if (
+          (payload.op === 'error' || payload.op === 'subscribed') &&
+          ((payload.rid != null && payload.rid !== 'live-price') ||
+            (payload.op === 'error' && payload.channel != null && payload.channel !== topic))
+        ) {
+          return
+        }
+        const acknowledgedFilter = payload.filter
+        const invalidAcknowledgment =
+          payload.op === 'subscribed' &&
+          (payload.channel !== topic ||
+            (acknowledgedFilter?.symbol != null && acknowledgedFilter.symbol !== subscriptionSymbol) ||
+            (provider != null &&
+              ((payload.provider != null && payload.provider !== provider) ||
+                (acknowledgedFilter?.provider != null && acknowledgedFilter.provider !== provider))) ||
+            (windowSeconds != null && acknowledgedFilter?.window_seconds !== windowSeconds))
+        if (payload.op === 'error' || invalidAcknowledgment) {
+          subscriptionRejected =
+            invalidAcknowledgment || payload.code === 'bad_filter' || payload.code === 'source_mismatch'
+          setStatus('offline')
+          setFeedUnavailable(subscriptionRejected)
+          setMarketStatus(null)
+          setData([])
+          heartbeatController?.clear()
+          ws = null
+          closeWebSocketWhenReady(socket)
+          if (!subscriptionRejected) {
+            scheduleReconnect()
+          }
+          return
+        }
+        if (payload.op === 'subscribed') {
+          heartbeatController?.markActivity(socket, arrivalTimestamp)
+          return
+        }
+        if (payload.v !== 1 || payload.channel !== topic) {
+          return
+        }
+        if (!Number.isSafeInteger(payload.seq) || payload.seq < 1) {
+          return
+        }
+        if (payload.dropped || (lastSequence != null && payload.seq !== lastSequence + 1)) {
+          idleRecoveryRequested = true
+          setData([])
+          setStatus('connecting')
+          heartbeatController?.clear()
+          ws = null
+          closeWebSocketWhenReady(socket)
+          scheduleReconnect()
+          return
+        }
+        lastSequence = payload.seq
         const activeEventEndTimestamp = eventEndTimestampRef.current
-        const updates = extractLivePriceUpdates(payload, topic, subscriptionSymbol, arrivalTimestamp)
+        const updates = extractLivePriceUpdates(payload, topic, subscriptionSymbol, provider, windowSeconds)
         const normalizedUpdates = updates
           .map((update) => {
             const normalizedPrice = normalizeLiveChartPrice(update.price, topic)
@@ -174,9 +266,48 @@ export function useLiveSeriesWebSocket({
           return
         }
         heartbeatController?.markActivity(socket, arrivalTimestamp)
+        const sourceMarketStatus = payload.payload?.market_status
+        setMarketStatus((previous) =>
+          sourceMarketStatus === 'open' || sourceMarketStatus === 'closed' || sourceMarketStatus === 'unknown'
+            ? sourceMarketStatus
+            : previous,
+        )
 
         const latest = wsUpdatesForRender.at(-1)
         if (!latest) {
+          return
+        }
+        const restoresClearedWindow =
+          idleRecoveryRequested && messageIsSnapshot && latest.timestamp === lastRecoveredSourceTimestamp
+        if (lastRecoveredSourceTimestamp != null) {
+          if (
+            latest.timestamp < lastRecoveredSourceTimestamp ||
+            (latest.timestamp === lastRecoveredSourceTimestamp &&
+              latest.price === latestKnownPrice &&
+              !restoresClearedWindow)
+          ) {
+            return
+          }
+          if (!restoresClearedWindow) {
+            lastRecoveredSourceTimestamp = latest.timestamp
+          }
+        }
+
+        function currentWindowPoints() {
+          return wsUpdatesForRender
+            .filter(
+              (update) => update.timestamp > arrivalTimestamp - LIVE_WINDOW_MS && update.timestamp <= arrivalTimestamp,
+            )
+            .map((update) => ({ date: new Date(update.timestamp), [SERIES_KEY]: update.price }))
+            .slice(-MAX_POINTS)
+        }
+
+        if (restoresClearedWindow) {
+          idleRecoveryRequested = false
+          lastMessageArrivalTimestamp = arrivalTimestamp
+          latestKnownPrice = latest.price
+          setStatus('live')
+          setData(currentWindowPoints)
           return
         }
 
@@ -191,12 +322,26 @@ export function useLiveSeriesWebSocket({
         if (idleRecoveryRequested || idleGapDetected) {
           if (!idleRecoveryIsActive) {
             startIdleRecovery(latest.price, arrivalTimestamp)
+            recoveryLatestSourceTimestamp = latest.timestamp
           }
           idleRecoveryRequested = false
         }
 
         lastMessageArrivalTimestamp = arrivalTimestamp
         latestKnownPrice = latest.price
+
+        if (idleRecoveryIsActive && !messageIsSnapshot) {
+          // Collapse queued ticks to the newest source value during the resume window.
+          if (recoveryLatestSourceTimestamp == null || latest.timestamp >= recoveryLatestSourceTimestamp) {
+            pendingRecoveryUpdate = latest
+            recoveryLatestSourceTimestamp = latest.timestamp
+          }
+          return
+        }
+        if (idleRecoveryIsActive) {
+          pendingRecoveryUpdate = null
+          recoveryLatestSourceTimestamp = latest.timestamp
+        }
 
         const cadenceTransitionDurationMs = resolveLivePriceTransitionDuration(
           previousPriceMessageTimestamp,
@@ -211,16 +356,15 @@ export function useLiveSeriesWebSocket({
         previousPriceMessageTimestamp = arrivalTimestamp
 
         setStatus('live')
-        writePersistedLivePrice(topic, subscriptionSymbol, latest.price, latest.timestamp)
+        writePersistedLivePrice(storageKey, subscriptionSymbol, latest.price, latest.timestamp)
 
         setData((prev) => {
           const cutoff = arrivalTimestamp - LIVE_DATA_RETENTION_MS
 
           if (shouldReanchorAfterIdle) {
-            // A resumed connection may deliver a large historical snapshot or a
-            // backlog of updates. Keep only the current value and let the next
-            // live update continue from this fresh 40-second window.
-            return buildLiveSeriesIdleResetData(latest.price, transitionStartTimestamp)
+            // A fresh subscription carries actual timestamped prices. Replace the
+            // whole visible window; do not draw a flat history across the gap.
+            return currentWindowPoints()
           }
 
           if (messageIsSnapshot) {
@@ -285,10 +429,28 @@ export function useLiveSeriesWebSocket({
         const visibilityTimestamp = Date.now()
         if (document.hidden) {
           hiddenAtTimestamp ??= visibilityTimestamp
+          if (idleRecoveryUntilTimestamp != null) {
+            idleRecoveryRequested = true
+          }
+          clearIdleRecoveryTimer()
+          idleRecoveryUntilTimestamp = null
+          pendingRecoveryUpdate = null
+          recoveryLatestSourceTimestamp = null
+          setIdleRecovery(null)
         } else {
           const hiddenDuration = hiddenAtTimestamp == null ? 0 : visibilityTimestamp - hiddenAtTimestamp
-          if (hiddenDuration >= LIVE_DATA_RETENTION_MS) {
+          if (hiddenDuration >= LIVE_PRICE_TRANSITION_MS || idleRecoveryRequested) {
             idleRecoveryRequested = true
+            setResumedAtTimestamp(visibilityTimestamp)
+            setData([])
+            const previousSocket = ws
+            if (previousSocket) {
+              heartbeatController?.clear()
+              clearReconnect()
+              ws = null
+              closeWebSocketWhenReady(previousSocket)
+              connect()
+            }
           }
           hiddenAtTimestamp = null
           previousPriceMessageTimestamp = null
@@ -314,7 +476,7 @@ export function useLiveSeriesWebSocket({
       }
 
       function connect() {
-        if (!isActive || ws || document.hidden) {
+        if (!isActive || subscriptionRejected || ws || document.hidden) {
           return
         }
         const socket = new WebSocket(resolvedWsUrl)
@@ -330,13 +492,21 @@ export function useLiveSeriesWebSocket({
         connect,
         getWebSocket: () => ws,
         isActive: () => isActive,
-        probeWebSocket: probeWebSocketWithPong,
+        probeWebSocket: (socket) =>
+          probeWebSocketWithPong(socket, 5_000, '{"op":"ping"}', (data) => {
+            try {
+              return typeof data === 'string' && JSON.parse(data).op === 'pong'
+            } catch {
+              return false
+            }
+          }),
         resetWebSocket: () => {
           heartbeatController?.clear()
           ws = null
         },
       })
       heartbeatController = createWebSocketHeartbeatController({
+        pingMessage: '{"op":"ping"}',
         getWebSocket: () => ws,
         isActive: () => isActive,
         onConnectionLost: (socket) => {
@@ -355,8 +525,15 @@ export function useLiveSeriesWebSocket({
         setStatus('offline')
         clearIdleRecoveryTimer()
         idleRecoveryUntilTimestamp = null
+        pendingRecoveryUpdate = null
+        recoveryLatestSourceTimestamp = null
+        lastRecoveredSourceTimestamp = null
+        setData([])
         setIdleRecovery(null)
+        setFeedUnavailable(false)
+        setMarketStatus(null)
         setIdleRecoveryVersion(0)
+        setResumedAtTimestamp(null)
         heartbeatController.clear()
         clearReconnect()
         document.removeEventListener('visibilitychange', handleVisibilityChange)
@@ -373,8 +550,8 @@ export function useLiveSeriesWebSocket({
         }
       }
     },
-    [eventType, topic, isLiveView, wsUrl, subscriptionSymbol],
+    [provider, windowSeconds, storageKey, topic, isLiveView, wsUrl, subscriptionSymbol],
   )
 
-  return { data, idleRecovery, idleRecoveryVersion, status }
+  return { data, idleRecovery, idleRecoveryVersion, resumedAtTimestamp, status, feedUnavailable, marketStatus }
 }

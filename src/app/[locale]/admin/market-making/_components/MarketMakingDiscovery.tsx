@@ -61,6 +61,7 @@ import { usePublicRuntimeConfig } from '@/hooks/usePublicRuntimeConfig'
 import { useSignaturePromptRunner } from '@/hooks/useSignaturePromptRunner'
 import { Link } from '@/i18n/navigation'
 import { COLLATERAL_TOKEN_ADDRESS, MARKET_MAKER_ESCROW_ADDRESS, POLY_SYNCER_CREATOR_ADDRESS } from '@/lib/contracts'
+import { resolveMarketAssetUrl } from '@/lib/image/asset-reference'
 import {
   linkSponsorEmail,
   NotificationApiError,
@@ -75,6 +76,12 @@ import {
   shouldCloseExistingDeployment,
   shouldResetImportActions,
 } from '@/lib/market-making-discovery'
+import {
+  DEFAULT_SPONSORSHIP_OPTIONS,
+  multiMarketDiscountBps,
+  resolveSponsorshipSelection,
+  type SponsorshipOptions,
+} from '@/lib/market-making-pricing'
 import {
   buildMarketMakerQuoteInput,
   displayedCostAtomic,
@@ -132,6 +139,7 @@ interface MarketMakingCopy {
   duration: string
   dayCount: string
   untilDate: string
+  multiMarketDiscount: string
   makerReward: string
   sponsorPremium: string
   sponsorPremiumHelp: string
@@ -213,6 +221,7 @@ interface MarketMakingDiscoveryProps {
 }
 
 interface EscrowPricingBreakdown {
+  multiMarketDiscountBps?: number
   marketMakerReward: string
   protocolFee: string
   total: string
@@ -242,6 +251,7 @@ interface EscrowPreviewResponse {
 }
 
 interface EscrowConfigResponse {
+  sponsorshipOptions?: SponsorshipOptions
   pricingConfig: {
     acceptDeadlineLeadSeconds?: number
     baseCoverageBps?: number
@@ -378,8 +388,6 @@ interface EscrowImportResponse {
   message: string | null
 }
 
-const DEPTH_OPTIONS = [500, 1000, 2500, 5000]
-const SPREAD_OPTIONS = [100, 200, 300, 500]
 const USDC_ATOMIC_SCALE = 1_000_000n
 const MAX_USDC_ALLOWANCE = (1n << 256n) - 1n
 
@@ -467,22 +475,6 @@ function fundingErrorMessage(error: unknown, copy: MarketMakingCopy) {
   return copy.transactionFailed
 }
 
-function normalizeImageUrl(value: string | null) {
-  const normalized = value?.trim()
-  if (!normalized) {
-    return null
-  }
-  if (normalized.startsWith('/') && !normalized.startsWith('//')) {
-    return normalized
-  }
-  try {
-    const parsed = new URL(normalized)
-    return parsed.protocol === 'https:' || parsed.protocol === 'http:' ? parsed.toString() : null
-  } catch {
-    return null
-  }
-}
-
 function getMarketEndDate(item: MarketMakingDiscoveryItem) {
   const parsed = item.endDate ? new Date(item.endDate) : null
   if (parsed && Number.isFinite(parsed.getTime())) {
@@ -530,7 +522,7 @@ function getMarketLabel(item: MarketMakingDiscoveryItem, copy: MarketMakingCopy)
 }
 
 function MarketAvatar({ item }: { item: MarketMakingDiscoveryItem }) {
-  const imageUrl = normalizeImageUrl(item.iconUrl)
+  const imageUrl = resolveMarketAssetUrl(item.iconUrl)
   if (imageUrl) {
     return (
       <div className="relative size-12 shrink-0 overflow-hidden rounded-xl border bg-muted sm:size-14">
@@ -700,7 +692,7 @@ function MarketRow({
       {item.markets.length > 1 && expanded && (
         <div className="mt-4 divide-y rounded-xl border bg-muted/20 px-4">
           {item.markets.map((market) => {
-            const marketImageUrl = item.showMarketIcons ? normalizeImageUrl(market.iconUrl) : null
+            const marketImageUrl = item.showMarketIcons ? resolveMarketAssetUrl(market.iconUrl) : null
             return (
               <div key={market.id} className="flex min-w-0 items-center justify-between gap-4 py-3 text-sm">
                 <span className="flex min-w-0 items-center gap-3">
@@ -739,15 +731,19 @@ function DepthPreview({
   buyOrders,
   sellOrders,
   maxLabel,
+  maximumDepth,
+  maximumSpread,
 }: {
   depth: number
   spread: number
   buyOrders: string
   sellOrders: string
   maxLabel: string
+  maximumDepth: number
+  maximumSpread: number
 }) {
-  const width = 18 + (depth / Math.max(...DEPTH_OPTIONS)) * 82
-  const gap = 4 + (spread / Math.max(...SPREAD_OPTIONS)) * 18
+  const width = 18 + (depth / maximumDepth) * 82
+  const gap = 4 + (spread / maximumSpread) * 18
   return (
     <div className="mt-3" aria-hidden="true">
       <div
@@ -1195,12 +1191,13 @@ function CampaignDialog({
       }),
     [item.markets, usesImportFlow],
   )
-  const [depth, setDepth] = useState(1000)
-  const [spread, setSpread] = useState(300)
+  const [requestedDepth, setDepth] = useState(1000)
+  const [requestedSpread, setSpread] = useState(300)
   const [sponsorPremiumPercent, setSponsorPremiumPercent] = useState('0')
   const [serviceEnd, setServiceEnd] = useState(initialServiceEnd)
   const [calendarOpen, setCalendarOpen] = useState(false)
   const [issuedQuote, setIssuedQuote] = useState<EscrowIssuedQuoteResponse | null>(null)
+  const [issuedQuoteInput, setIssuedQuoteInput] = useState<string | null>(null)
   const [issueError, setIssueError] = useState<string | null>(null)
   const [isIssuing, setIsIssuing] = useState(false)
   const [importId, setImportId] = useState<string | null>(null)
@@ -1247,6 +1244,19 @@ function CampaignDialog({
     }
   }, [address])
 
+  const configQuery = useQuery({
+    queryKey: ['market-making-escrow-config', escrowBaseUrl],
+    enabled: open,
+    staleTime: 5 * 60_000,
+    retry: false,
+    queryFn: () => fetchEscrowJson<EscrowConfigResponse>(`${escrowBaseUrl}/api/config`),
+  })
+  const selection = resolveSponsorshipSelection(configQuery.data, requestedDepth, requestedSpread)
+  const sponsorshipOptions = selection?.options ?? DEFAULT_SPONSORSHIP_OPTIONS
+  const depth = selection?.depth ?? 1000
+  const spread = selection?.spread ?? 300
+  const pricingConfigReady = configQuery.isSuccess && selection !== null
+
   const quoteInput = useMemo(
     () =>
       buildMarketMakerQuoteInput({
@@ -1276,18 +1286,12 @@ function CampaignDialog({
       usesImportFlow,
     ],
   )
-  const configQuery = useQuery({
-    queryKey: ['market-making-escrow-config', escrowBaseUrl],
-    enabled: open,
-    staleTime: 5 * 60_000,
-    retry: false,
-    queryFn: () => fetchEscrowJson<EscrowConfigResponse>(`${escrowBaseUrl}/api/config`),
-  })
   const minimumServiceEndDate = getMinimumServiceEndDate(configQuery.data, Boolean(item.seriesSlug))
   const hasSelectableServiceWindow = sponsorSeries
     ? Boolean(item.seriesSlug && item.creatorFilter)
     : marketEndDate >= minimumServiceEndDate
   const canRequestQuote =
+    pricingConfigReady &&
     open &&
     isConnected &&
     Boolean(address) &&
@@ -1299,12 +1303,16 @@ function CampaignDialog({
     enabled: canRequestQuote,
     staleTime: 15_000,
     retry: false,
-    queryFn: () =>
-      fetchEscrowJson<EscrowPreviewResponse>(`${escrowBaseUrl}/api/quote/preview`, {
+    queryFn: () => {
+      if (!pricingConfigReady) {
+        throw new Error(copy.quoteUnavailable)
+      }
+      return fetchEscrowJson<EscrowPreviewResponse>(`${escrowBaseUrl}/api/quote/preview`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(quoteInput),
-      }),
+      })
+    },
   })
   const refetchPreview = previewQuery.refetch
   const preview = previewQuery.data
@@ -1531,6 +1539,7 @@ function CampaignDialog({
 
   function clearIssuedQuote() {
     setIssuedQuote(null)
+    setIssuedQuoteInput(null)
     setIssueError(null)
   }
 
@@ -1819,7 +1828,7 @@ function CampaignDialog({
       }
       return
     }
-    if (quoteConditionIds.length !== item.markets.length || preview?.status !== 'priced') {
+    if (!canRequestQuote || preview?.status !== 'priced') {
       return
     }
     if (!transactionWalletClient || !publicClient) {
@@ -2026,7 +2035,11 @@ function CampaignDialog({
         throw new Error(copy.quoteUnavailable)
       }
 
-      const canReuseIssuedQuote = issuedQuote && issuedQuote.quote.validUntil > Math.floor(Date.now() / 1000) + 15
+      const currentQuoteInput = JSON.stringify(quoteInput)
+      const canReuseIssuedQuote =
+        issuedQuote &&
+        issuedQuoteInput === currentQuoteInput &&
+        issuedQuote.quote.validUntil > Math.floor(Date.now() / 1000) + 15
       const issued = canReuseIssuedQuote
         ? issuedQuote
         : await fetchEscrowJson<EscrowIssuedQuoteResponse>(
@@ -2060,6 +2073,7 @@ function CampaignDialog({
         throw new Error('Signed quote does not match the expected sponsor, chain, or escrow proxy.')
       }
       setIssuedQuote(issued)
+      setIssuedQuoteInput(currentQuoteInput)
 
       const sponsor = address as `0x${string}`
       const reward = BigInt(issued.quote.reward)
@@ -2159,7 +2173,7 @@ function CampaignDialog({
         <div className="min-h-0 flex-1 overflow-y-auto lg:contents">
           <div className="space-y-3 pb-3 lg:col-start-1 lg:row-span-2 lg:row-start-1 lg:min-h-0 lg:overflow-y-auto lg:pr-1">
             <section className="rounded-xl border p-3">
-              <div className="grid gap-3 sm:grid-cols-2">
+              <div className="grid gap-3">
                 <div>
                   <div className="mb-2 flex items-center gap-1.5">
                     <h3 className="font-semibold">{copy.depth}</h3>
@@ -2178,13 +2192,13 @@ function CampaignDialog({
                       <TooltipContent className="max-w-72 text-sm">{copy.depthHelp}</TooltipContent>
                     </Tooltip>
                   </div>
-                  <div className="grid grid-cols-4 gap-1.5">
-                    {DEPTH_OPTIONS.map((option) => (
+                  <div className="grid grid-cols-[repeat(auto-fit,minmax(5.5rem,1fr))] gap-1.5">
+                    {sponsorshipOptions.depthPerSideUsdc.map((option) => (
                       <Button
                         key={option}
                         type="button"
                         variant={depth === option ? 'default' : 'outline'}
-                        className="h-9 px-1.5 text-xs"
+                        className="h-9 min-w-0 px-1.5 text-sm"
                         onClick={() => {
                           setDepth(option)
                           clearIssuedQuote()
@@ -2215,12 +2229,12 @@ function CampaignDialog({
                     </Tooltip>
                   </div>
                   <div className="grid grid-cols-4 gap-1.5">
-                    {SPREAD_OPTIONS.map((option) => (
+                    {sponsorshipOptions.maxSpreadBps.map((option) => (
                       <Button
                         key={option}
                         type="button"
                         variant={spread === option ? 'default' : 'outline'}
-                        className="h-9 px-1.5 text-xs"
+                        className="h-9 min-w-0 px-1.5 text-sm"
                         onClick={() => {
                           setSpread(option)
                           clearIssuedQuote()
@@ -2239,6 +2253,8 @@ function CampaignDialog({
                   buyOrders={copy.buyOrders}
                   sellOrders={copy.sellOrders}
                   maxLabel={copy.max}
+                  maximumDepth={selection?.maximumDepth ?? depth}
+                  maximumSpread={selection?.maximumSpread ?? spread}
                 />
               </div>
             </section>
@@ -2343,6 +2359,18 @@ function CampaignDialog({
           <aside className="mt-4 flex flex-col gap-3 lg:sticky lg:top-0 lg:col-start-2 lg:row-start-1 lg:mt-0 lg:min-h-0 lg:overflow-y-auto">
             <section className="relative rounded-xl border bg-muted/60 p-3.5 sm:p-4">
               <div className="space-y-3 text-sm">
+                {item.markets.length > 1 && (
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-muted-foreground">{copy.multiMarketDiscount}</span>
+                    <span className="shrink-0 font-medium">
+                      {breakdown
+                        ? new Intl.NumberFormat(locale, { style: 'percent', maximumFractionDigits: 2 }).format(
+                            multiMarketDiscountBps(breakdown) / 10_000,
+                          )
+                        : '—'}
+                    </span>
+                  </div>
+                )}
                 <div className="flex flex-wrap items-start gap-x-3 gap-y-1.5 border-b pb-3">
                   <div className="min-w-0 flex-1">
                     <div className="flex items-center gap-1.5">
@@ -2406,6 +2434,8 @@ function CampaignDialog({
                   <div className="flex min-h-[96px] items-center rounded-lg border border-destructive/30 bg-destructive/5 p-3 text-sm text-destructive">
                     {previewQuery.isError ? quoteErrorMessage(previewQuery.error, copy) : copy.quoteUnavailable}
                   </div>
+                ) : configQuery.isError || (configQuery.isSuccess && selection === null) ? (
+                  <p className="text-muted-foreground">{copy.quoteUnavailable}</p>
                 ) : (!canRequestQuote || previewQuery.isLoading) && !breakdown ? (
                   <div className="flex min-h-[96px] items-center justify-center gap-2 rounded-lg bg-background/60 p-3 text-sm text-muted-foreground">
                     <LoaderCircleIcon className="size-4 animate-spin" />
@@ -2486,7 +2516,8 @@ function CampaignDialog({
               isIssuing ||
               !sponsorPremiumValid ||
               (isConnected &&
-                (preview?.status !== 'priced' ||
+                (!canRequestQuote ||
+                  preview?.status !== 'priced' ||
                   previewQuery.isLoading ||
                   previewQuery.isFetching ||
                   !transactionWalletClient ||

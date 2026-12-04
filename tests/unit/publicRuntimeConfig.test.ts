@@ -17,6 +17,7 @@ void mock.module('@/lib/db/queries/settings', () => ({
 }))
 
 const RUNTIME_ENV_KEYS_BY_CONFIG_KEY = {
+  assetsUrl: 'ASSETS_URL',
   clobUrl: 'CLOB_URL',
   communityUrl: 'COMMUNITY_URL',
   createMarketUrl: 'CREATE_MARKET_URL',
@@ -33,7 +34,6 @@ const RUNTIME_ENV_KEYS_BY_CONFIG_KEY = {
   reownAppKitProjectId: 'REOWN_APPKIT_PROJECT_ID',
   sdkDownloadUrl: 'SDK_DOWNLOAD_URL',
   sentryDsn: 'SENTRY_DSN',
-  userPnlUrl: 'USER_PNL_URL',
   wsClobUrl: 'WS_CLOB_URL',
   wsLiveDataUrl: 'WS_LIVE_DATA_URL',
 } as const
@@ -70,13 +70,48 @@ describe('public runtime config resolution', () => {
 
   it('allows Kuest service URL env values to override defaults', () => {
     const env = Object.fromEntries(
-      KUEST_DEFAULT_CONFIG_KEYS.map((key) => [RUNTIME_ENV_KEYS_BY_CONFIG_KEY[key], `https://override.example/${key}`]),
+      KUEST_DEFAULT_CONFIG_KEYS.map((key) => [
+        RUNTIME_ENV_KEYS_BY_CONFIG_KEY[key],
+        key === 'assetsUrl' ? 'https://assets.override.example' : `https://override.example/${key}`,
+      ]),
     )
     const config = resolvePublicRuntimeEnv(env)
 
     for (const key of KUEST_DEFAULT_CONFIG_KEYS) {
-      expect(config[key]).toBe(`https://override.example/${key}`)
+      expect(config[key]).toBe(env[RUNTIME_ENV_KEYS_BY_CONFIG_KEY[key]])
     }
+  })
+
+  it('uses the same Assets service on both networks and accepts only HTTPS origins', () => {
+    for (const CHAIN_ID of ['137', '80002']) {
+      const assetsUrl = defaultPublicRuntimeConfig.assetsUrl
+      expect(resolvePublicRuntimeEnv({ CHAIN_ID }).assetsUrl).toBe(assetsUrl)
+      expect(resolvePublicRuntimeEnv({ CHAIN_ID, ASSETS_URL: ' https://assets.operator.example/ ' }).assetsUrl).toBe(
+        'https://assets.operator.example',
+      )
+      expect(resolvePublicRuntimeEnv({ CHAIN_ID, ASSETS_URL: 'https://assets.operator.example:8443/' }).assetsUrl).toBe(
+        'https://assets.operator.example:8443',
+      )
+      for (const ASSETS_URL of [
+        'http://assets.operator.example',
+        'https://assets.operator.example/prefix',
+        'https://user@assets.operator.example',
+        'https://assets.operator.example?mode=read',
+        'https://gateway.irys.xyz',
+      ]) {
+        expect(resolvePublicRuntimeEnv({ CHAIN_ID, ASSETS_URL }).assetsUrl).toBe(assetsUrl)
+      }
+    }
+  })
+
+  it('uses DATA_URL as the sole Data API base even when a legacy User PNL URL is configured', () => {
+    const config = resolvePublicRuntimeEnv({
+      CHAIN_ID: '137',
+      DATA_URL: 'https://data-api.example',
+      USER_PNL_URL: 'https://user-pnl-api.kuest.com',
+    })
+    expect(config.dataUrl).toBe('https://data-api.example')
+    expect('userPnlUrl' in config).toBe(false)
   })
 
   it('parses CHAIN_ID from the environment', () => {
@@ -124,11 +159,13 @@ describe('public runtime config resolution', () => {
 
     const { getPublicRuntimeConfig } = await import('@/lib/public-runtime-config.server')
     const config = await getPublicRuntimeConfig({
+      ASSETS_URL: 'https://assets.operator.example',
       SITE_URL: 'https://kuest.test',
       VERCEL_GIT_COMMIT_MESSAGE: 'Sync fork\n\nUpstream: abcdef1234567890',
     })
 
     expect(config.commitSha).toBe('abcdef1')
     expect(config.lifiIntegrator).toBe('kuest-widget')
+    expect(config.assetsUrl).toBe('https://assets.operator.example')
   })
 })

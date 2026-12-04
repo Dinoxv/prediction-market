@@ -35,7 +35,11 @@ import { buildPublicEventListVisibilityCondition } from '@/lib/event-visibility'
 import { resolveEventPagePath } from '@/lib/events-routing'
 import { formatDollarValueLabel } from '@/lib/formatters'
 import { loadHomeFeaturedNews } from '@/lib/home-featured-news'
-import { findNextHomeFeaturedSeriesEvent, isHomeFeaturedEventEnded } from '@/lib/home-featured-rollover'
+import {
+  findNextHomeFeaturedSeriesEvent,
+  isHomeFeaturedEventEnded,
+  resolveHomeFeaturedEventEndTimestamp,
+} from '@/lib/home-featured-rollover'
 import { getHomeFeaturedSettingsFromSettings } from '@/lib/home-featured-settings'
 import { HOME_INITIAL_EVENTS_CACHE_LIFE } from '@/lib/home-initial-events-cache'
 import { resolveDisplayPrice } from '@/lib/market-chance'
@@ -416,35 +420,31 @@ export async function getNextHomeFeaturedSeriesRolloverEvent(
     return null
   }
 
-  const { data: seriesEvents, error: seriesEventsError } = await EventRepository.getSeriesEventsBySeriesSlug(
-    currentEvent.series_slug,
-  )
-  if (seriesEventsError) {
-    throw seriesEventsError
-  }
-
   const now = Date.now()
-  const liveSeriesEntry = (seriesEvents ?? [])
-    .filter((entry) => entry.status === 'active' && Date.parse(entry.end_date ?? '') > now)
-    .sort((left, right) => Date.parse(left.end_date!) - Date.parse(right.end_date!))[0]
-  const previousSeriesEntry = (seriesEvents ?? [])
-    .filter(
-      (entry) =>
-        entry.status === 'resolved' ||
-        entry.status === 'archived' ||
-        Boolean(entry.resolved_at) ||
-        Date.parse(entry.end_date ?? '') <= now,
-    )
-    .sort((left, right) => Date.parse(right.end_date!) - Date.parse(left.end_date!))[0]
-  const isImmediatePredecessor =
-    Boolean(liveSeriesEntry) &&
-    currentEvent.id === previousSeriesEntry?.id &&
-    isHomeFeaturedEventEnded(currentEvent, now)
-  if (currentEvent.id !== target.eventId && currentEvent.id !== liveSeriesEntry?.id && !isImmediatePredecessor) {
+  const currentEnded = isHomeFeaturedEventEnded(currentEvent, now)
+  if (currentEvent.id !== target.eventId && !currentEnded) {
     return null
   }
 
-  const nextSeriesEntry = findNextHomeFeaturedSeriesEvent(seriesEvents ?? [], currentEvent, now)
+  let nextSeriesEntry: { id: string; slug: string } | null = null
+  if (currentEnded && currentEvent.id !== target.eventId) {
+    nextSeriesEntry = { id: target.eventId, slug: target.eventSlug }
+  } else {
+    const currentEndTimestamp = resolveHomeFeaturedEventEndTimestamp(currentEvent)
+    if (currentEndTimestamp != null) {
+      const after = new Date(currentEnded ? now : Math.max(now, currentEndTimestamp))
+      const { data, error } = await HomeFeaturedEventsRepository.findNextSeriesRolloverEvent(
+        currentEvent.series_slug,
+        currentEvent.id,
+        after,
+      )
+      if (error) {
+        throw error
+      }
+      nextSeriesEntry = data
+    }
+  }
+
   const nextEvent = nextSeriesEntry ? await loadHomeFeaturedEvent(nextSeriesEntry.slug, locale) : null
   const contextInput = {
     targetType: target.targetType,
@@ -455,7 +455,7 @@ export async function getNextHomeFeaturedSeriesRolloverEvent(
     refreshNews: true,
   }
   const [contextItems, nextContextItems] = await Promise.all([
-    isImmediatePredecessor ? [] : resolveContextItems({ ...contextInput, event: currentEvent }),
+    currentEnded ? [] : resolveContextItems({ ...contextInput, event: currentEvent }),
     nextEvent ? resolveContextItems({ ...contextInput, event: nextEvent }) : [],
   ])
 
@@ -956,7 +956,19 @@ export async function listHomeFeaturedEvents(
     )
     return []
   }
-  const liveSeriesEntries: Array<readonly [string, HomeFeaturedLiveSeriesData]> = await Promise.all(
+  const currentContextItemsPromise = Promise.all(
+    resolvedEvents.map(({ event, target }) =>
+      resolveContextItems({
+        event,
+        targetType: target.targetType,
+        mode: resolveEffectiveContextMode(target.contextMode, settings.defaultContextMode),
+        featuredId: target.featuredId,
+        settings,
+        locale,
+      }),
+    ),
+  )
+  const liveSeriesEntriesPromise: Promise<Array<readonly [string, HomeFeaturedLiveSeriesData]>> = Promise.all(
     resolvedEvents.map(async ({ event, target }) => {
       if (target.targetType !== 'series' || !event.series_slug) {
         return [event.id, { config: null, seriesEvents: [], nextEvent: null }] as const
@@ -981,7 +993,8 @@ export async function listHomeFeaturedEvents(
         event.id,
         {
           config: configResult.data ?? null,
-          seriesEvents,
+          // Homepage previews have no series navigation; retain history only to select the same successor above.
+          seriesEvents: [],
           nextEvent: nextEvent
             ? buildHomeFeaturedRolloverEvent(
                 nextEvent,
@@ -1000,45 +1013,40 @@ export async function listHomeFeaturedEvents(
       ] as const
     }),
   )
+  const [liveSeriesEntries, currentContextItems] = await Promise.all([
+    liveSeriesEntriesPromise,
+    currentContextItemsPromise,
+  ])
   const liveSeriesByEventId = new Map(liveSeriesEntries)
 
-  return Promise.all(
-    resolvedEvents.map(async (entry, index, all): Promise<HomeFeaturedEventCard> => {
-      const { target, event } = entry
-      const kind = resolveCardKind(event)
-      const mode = resolveEffectiveContextMode(target.contextMode, settings.defaultContextMode)
-      const temporal = resolveTemporalStatus(event, locale)
-      const liveSeries = liveSeriesByEventId.get(event.id)
+  return resolvedEvents.map((entry, index, all): HomeFeaturedEventCard => {
+    const { target, event } = entry
+    const kind = resolveCardKind(event)
+    const mode = resolveEffectiveContextMode(target.contextMode, settings.defaultContextMode)
+    const temporal = resolveTemporalStatus(event, locale)
+    const liveSeries = liveSeriesByEventId.get(event.id)
 
-      return {
-        featuredId: target.featuredId,
-        targetType: target.targetType,
-        source: target.source,
-        rank: target.rank,
-        contextMode: mode,
-        kind,
-        event,
-        primaryMarkets: buildPrimaryMarkets(event, kind),
-        topOutcomes: buildTopOutcomes(event, kind),
-        contextItems: await resolveContextItems({
-          event,
-          targetType: target.targetType,
-          mode,
-          featuredId: target.featuredId,
-          settings,
-          locale,
-        }),
-        previousTitle: all[index - 1]?.event.title ?? all.at(-1)?.event.title ?? null,
-        nextTitle: all[index + 1]?.event.title ?? all[0]?.event.title ?? null,
-        resolvedEventId: target.eventId,
-        resolvedSeriesSlug: target.seriesSlug,
-        temporalStatus: temporal.temporalStatus,
-        temporalLabel: temporal.temporalLabel,
-        sportsMarketGroups: kind === 'sports' ? buildSportsMarketGroups(event) : [],
-        liveChartConfig: liveSeries?.config ?? null,
-        seriesEvents: liveSeries?.seriesEvents ?? [],
-        nextSeriesEvent: liveSeries?.nextEvent ?? null,
-      }
-    }),
-  )
+    return {
+      featuredId: target.featuredId,
+      targetType: target.targetType,
+      source: target.source,
+      rank: target.rank,
+      contextMode: mode,
+      kind,
+      event,
+      primaryMarkets: buildPrimaryMarkets(event, kind),
+      topOutcomes: buildTopOutcomes(event, kind),
+      contextItems: currentContextItems[index],
+      previousTitle: all[index - 1]?.event.title ?? all.at(-1)?.event.title ?? null,
+      nextTitle: all[index + 1]?.event.title ?? all[0]?.event.title ?? null,
+      resolvedEventId: target.eventId,
+      resolvedSeriesSlug: target.seriesSlug,
+      temporalStatus: temporal.temporalStatus,
+      temporalLabel: temporal.temporalLabel,
+      sportsMarketGroups: kind === 'sports' ? buildSportsMarketGroups(event) : [],
+      liveChartConfig: liveSeries?.config ?? null,
+      seriesEvents: liveSeries?.seriesEvents ?? [],
+      nextSeriesEvent: liveSeries?.nextEvent ?? null,
+    }
+  })
 }

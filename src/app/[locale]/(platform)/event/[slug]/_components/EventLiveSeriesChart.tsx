@@ -1,12 +1,14 @@
 'use client'
 
 import { useExtracted, useLocale } from 'next-intl'
+import dynamic from 'next/dynamic'
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 
 import type { Event, EventLiveChartConfig, EventSeriesEntry } from '@/types'
 import type { DataPoint, SeriesConfig } from '@/types/PredictionChartTypes'
 
 import PredictionChart from '@/components/PredictionChart'
+import { Skeleton } from '@/components/ui/skeleton'
 import { useSiteIdentity } from '@/hooks/useSiteIdentity'
 import { useWindowSize } from '@/hooks/useWindowSize'
 import { resolveEventPagePath } from '@/lib/events-routing'
@@ -25,9 +27,14 @@ import {
   getVisibleCountdownUnits,
   hexToRgba,
   inferIntervalMsFromSeriesSlug,
-  isCanonicalBinanceDailySnapshot,
+  isCanonicalChainlinkCloseSnapshot,
+  isCanonicalEventBoundEquityCloseSnapshot,
+  isCanonicalGoldDailyCloseSnapshot,
+  isGoldDailySeries,
+  isGoldMarketSessionOpen,
   isShortLiveSeriesCadence,
   isUsEquityMarketOpen,
+  livePriceFeedKey,
   LIVE_CHART_HEIGHT,
   LIVE_CHART_MARGIN_BOTTOM,
   LIVE_CHART_MARGIN_LEFT,
@@ -44,13 +51,17 @@ import {
   normalizeLiveChartPrice,
   normalizeSubscriptionSymbol,
   parseUtcDate,
-  requiresCanonicalBinanceDailyClose,
+  requiresCanonicalChainlinkClose,
+  resolveRecentPersistedLivePrice,
   resolveLiveChartPaddedDomainEnd,
   resolveDisplayedLiveSeriesBaselinePrice,
   resolveEventEndTimestamp,
   resolveLiveSeriesCountdown,
   resolveLiveSeriesDisplayPrice,
-  resolveLiveSeriesRealtimeTopic,
+  resolveLiveSeriesRealtimeFeed,
+  resolveLiveSeriesHistorySource,
+  resolveLiveSeriesReferenceStart,
+  resolveLiveSeriesStartTimestamp,
   SERIES_KEY,
   toCountdownLeftLabel,
 } from '../_utils/eventLiveSeriesChartUtils'
@@ -65,11 +76,14 @@ import {
   resolveLiveSeriesDeltaDisplayDigits,
   resolveLiveSeriesPriceDisplayDigits,
 } from '../_utils/liveSeriesPricePrecision'
-import EventChart from './EventChart'
 import EventLiveSeriesChartHeader from './EventLiveSeriesChartHeader'
 import EventLiveSeriesChartOverlay from './EventLiveSeriesChartOverlay'
 import EventLiveSeriesViewSwitch from './EventLiveSeriesViewSwitch'
 import EventSeriesPills from './EventSeriesPills'
+
+const EventChart = dynamic(() => import('./EventChart'), {
+  loading: () => <Skeleton className="h-96 w-full" />,
+})
 
 const LIVE_AXIS_RESPONSE_MS = 1_250
 const LIVE_AXIS_SETTLE_RATIO = 0.000_05
@@ -227,13 +241,10 @@ export default function EventLiveSeriesChart({
   showLiveMarketLink = true,
   featuredChartLayout = false,
 }: EventLiveSeriesChartProps) {
-  const subscriptionSymbol = useMemo(
-    () => normalizeSubscriptionSymbol(config.topic, config.symbol),
-    [config.symbol, config.topic],
-  )
-  const resetKey = preserveSeriesContinuity
-    ? `${config.topic}:${config.event_type}:${subscriptionSymbol}`
-    : `${event.id}:${config.topic}:${config.event_type}:${subscriptionSymbol}`
+  const realtimeFeed = resolveLiveSeriesRealtimeFeed(config)
+  const subscriptionSymbol = normalizeSubscriptionSymbol(realtimeFeed.topic, config.symbol)
+  const feedKey = `${livePriceFeedKey(config)}:${livePriceFeedKey(realtimeFeed)}:${subscriptionSymbol}`
+  const resetKey = preserveSeriesContinuity ? feedKey : `${event.id}:${feedKey}`
 
   return (
     <EventLiveSeriesChartContent
@@ -243,6 +254,7 @@ export default function EventLiveSeriesChart({
       seriesEvents={seriesEvents}
       config={config}
       subscriptionSymbol={subscriptionSymbol}
+      realtimeFeed={realtimeFeed}
       chartWidth={chartWidth}
       chartHeightOffset={chartHeightOffset}
       showSeriesControls={showSeriesControls}
@@ -262,6 +274,7 @@ interface EventLiveSeriesChartContentProps {
   seriesEvents: EventSeriesEntry[]
   config: EventLiveChartConfig
   subscriptionSymbol: string
+  realtimeFeed: ReturnType<typeof resolveLiveSeriesRealtimeFeed>
   chartWidth?: number
   chartHeightOffset: number
   showSeriesControls: boolean
@@ -279,6 +292,7 @@ function EventLiveSeriesChartContent({
   seriesEvents,
   config,
   subscriptionSymbol,
+  realtimeFeed,
   chartWidth: providedChartWidth,
   chartHeightOffset,
   showSeriesControls,
@@ -312,20 +326,20 @@ function EventLiveSeriesChartContent({
     return timestamps.length > 0 ? Math.max(...timestamps) : resolvedEndTimestamp
   }, [event.end_date, event.markets, resolvedEndTimestamp])
   const explicitEndTimestamp = scheduledEndTimestamp
-  const realtimeTopic = useMemo(
+  const liveSeriesStartTimestamp = useMemo(
     () =>
-      resolveLiveSeriesRealtimeTopic({
-        configuredTopic: config.topic,
-        activeWindowMinutes: config.active_window_minutes,
+      resolveLiveSeriesStartTimestamp({
+        seriesSlug: config.series_slug,
         eventStartTimestamp: startTimestamp,
         eventEndTimestamp: scheduledEndTimestamp,
+        activeWindowMinutes: config.active_window_minutes,
       }),
-    [config.active_window_minutes, config.topic, scheduledEndTimestamp, startTimestamp],
+    [config.active_window_minutes, config.series_slug, scheduledEndTimestamp, startTimestamp],
   )
-  const realtimeConfig = useMemo(
-    () => (realtimeTopic === config.topic ? config : { ...config, topic: realtimeTopic }),
-    [config, realtimeTopic],
-  )
+  const referenceSource = resolveLiveSeriesHistorySource(event.markets, config.provider)
+  const referenceTopic = config.topic
+  const realtimeTopic = realtimeFeed.topic
+  const usesBinanceSpot = realtimeFeed.provider === 'binance' && config.provider === 'chainlink'
   const hasExplicitEndTimestamp = explicitEndTimestamp != null
   const resolvedMarketsCount = event.markets.filter((market) => market.is_resolved || market.condition?.resolved).length
   const hasResolvedState = Boolean(
@@ -343,10 +357,12 @@ function EventLiveSeriesChartContent({
     referenceSnapshotStatus,
     persistedFallbackPrice: snapshotFallbackPrice,
   } = useLiveSeriesPriceSnapshot({
-    config: realtimeConfig,
+    config,
+    source: referenceSource,
+    eventSlug: event.slug,
     subscriptionSymbol,
     explicitEndTimestamp,
-    startTimestamp,
+    startTimestamp: liveSeriesStartTimestamp,
   })
   const isEventClosed =
     !preserveSeriesContinuity &&
@@ -354,30 +370,48 @@ function EventLiveSeriesChartContent({
     (hasResolvedState || Boolean(referenceSnapshot?.is_event_closed) || nowMs >= endTimestamp)
   const chartNowMs = isEventClosed ? endTimestamp : nowMs
 
-  const persistedFallbackPrice = snapshotFallbackPrice
   const seriesReferenceClassification = useMemo(
     () =>
       classifyLiveSeriesReference({
-        topic: realtimeTopic,
+        topic: referenceTopic,
+        provider: referenceSource ?? config.provider,
         activeWindowMinutes: config.active_window_minutes,
       }),
-    [config.active_window_minutes, realtimeTopic],
+    [config.active_window_minutes, config.provider, referenceTopic, referenceSource],
   )
 
-  const { data, idleRecovery, idleRecoveryVersion, status } = useLiveSeriesWebSocket({
+  const {
+    data,
+    idleRecovery,
+    idleRecoveryVersion,
+    resumedAtTimestamp,
+    status,
+    feedUnavailable: realtimeFeedUnavailable,
+    marketStatus,
+  } = useLiveSeriesWebSocket({
     topic: realtimeTopic,
-    eventType: config.event_type,
+    provider: realtimeFeed.provider,
+    windowSeconds: realtimeFeed.window_seconds,
     eventEndTimestamp: explicitEndTimestamp,
     subscriptionSymbol,
     isLiveView: isLiveView && !isEventClosed,
   })
 
+  const feedUnavailable = realtimeFeedUnavailable && (!usesBinanceSpot || !isEventClosed)
+  const persistedFallbackPrice = feedUnavailable && !usesBinanceSpot ? null : snapshotFallbackPrice
+
   const isMarketClosed = useMemo(() => {
-    if (realtimeTopic.trim().toLowerCase() !== 'equity_prices') {
+    if (realtimeTopic.trim().toLowerCase() !== 'price.equity') {
       return false
     }
+    if (marketStatus != null) {
+      return marketStatus === 'closed'
+    }
+    if (isGoldDailySeries(config.series_slug)) {
+      return !isGoldMarketSessionOpen(nowMs)
+    }
     return !isUsEquityMarketOpen(nowMs)
-  }, [nowMs, realtimeTopic])
+  }, [config.series_slug, nowMs, realtimeTopic, marketStatus])
 
   const series = useMemo<SeriesConfig[]>(
     () => [
@@ -405,8 +439,8 @@ function EventLiveSeriesChartContent({
       : fallbackChartWidth
 
   const snapshotOpeningPrice = useMemo(
-    () => normalizeReferencePrice(referenceSnapshot?.opening_price, realtimeTopic),
-    [realtimeTopic, referenceSnapshot?.opening_price],
+    () => normalizeReferencePrice(referenceSnapshot?.opening_price, referenceTopic),
+    [referenceTopic, referenceSnapshot?.opening_price],
   )
   const [retainedOpeningPrice, setRetainedOpeningPrice] = useState<number | null>(snapshotOpeningPrice)
   useLayoutEffect(() => {
@@ -428,19 +462,19 @@ function EventLiveSeriesChartContent({
   const referenceOpeningPrice =
     snapshotOpeningPrice ?? (preserveSeriesContinuity ? retainedOpeningPrice : snapshotOpeningPrice)
   const referenceClosingPrice = useMemo(
-    () => normalizeReferencePrice(referenceSnapshot?.closing_price, realtimeTopic),
-    [realtimeTopic, referenceSnapshot?.closing_price],
+    () => normalizeReferencePrice(referenceSnapshot?.closing_price, referenceTopic),
+    [referenceTopic, referenceSnapshot?.closing_price],
   )
   const latestReferencePriceBeforeEnd = useMemo(
     () =>
       resolveTimestampBoundedPrice({
         value: referenceSnapshot?.latest_price,
-        topic: realtimeTopic,
+        topic: referenceTopic,
         timestamp: referenceSnapshot?.latest_source_timestamp_ms ?? referenceSnapshot?.latest_window_end_ms,
         endTimestamp,
       }),
     [
-      realtimeTopic,
+      referenceTopic,
       endTimestamp,
       referenceSnapshot?.latest_price,
       referenceSnapshot?.latest_source_timestamp_ms,
@@ -459,18 +493,43 @@ function EventLiveSeriesChartContent({
 
     return persistedFallbackPrice.price
   }, [endTimestamp, persistedFallbackPrice])
-  const hasCanonicalBinanceDailySnapshot = isCanonicalBinanceDailySnapshot(referenceSnapshot)
-  const requiresCanonicalBinanceClose = requiresCanonicalBinanceDailyClose({
+  const hasCanonicalChainlinkSnapshot =
+    referenceSnapshotStatus === 'ready' &&
+    isCanonicalChainlinkCloseSnapshot(referenceSnapshot) &&
+    referenceSnapshot?.event_window_end_ms === endTimestamp &&
+    referenceSnapshot?.event_window_start_ms ===
+      resolveLiveSeriesReferenceStart(liveSeriesStartTimestamp, endTimestamp, config.active_window_minutes)
+  const needsCanonicalChainlinkClose = requiresCanonicalChainlinkClose({
     snapshot: referenceSnapshot,
     snapshotStatus: referenceSnapshotStatus,
     seriesClassification: seriesReferenceClassification,
   })
+  const requiresCanonicalGoldClose = isGoldDailySeries(config.series_slug)
+  const requiresCanonicalEquityClose =
+    config.series_slug === 'hood-daily-up-or-down' || config.series_slug === 'coin-daily-up-or-down'
+  const hasCanonicalGoldDailyClose = isCanonicalGoldDailyCloseSnapshot({
+    snapshot: referenceSnapshot,
+    snapshotStatus: referenceSnapshotStatus,
+    eventWindowStartTimestamp: liveSeriesStartTimestamp,
+    eventWindowEndTimestamp: explicitEndTimestamp,
+  })
+  const hasCanonicalEquityDailyClose = isCanonicalEventBoundEquityCloseSnapshot({
+    snapshot: referenceSnapshot,
+    snapshotStatus: referenceSnapshotStatus,
+    eventWindowStartTimestamp: liveSeriesStartTimestamp,
+    eventWindowEndTimestamp: explicitEndTimestamp,
+    expectedInstrument: subscriptionSymbol.toUpperCase(),
+  })
   const finalPrice = isEventClosed
-    ? requiresCanonicalBinanceClose
-      ? hasCanonicalBinanceDailySnapshot
+    ? requiresCanonicalGoldClose || requiresCanonicalEquityClose
+      ? (requiresCanonicalGoldClose ? hasCanonicalGoldDailyClose : hasCanonicalEquityDailyClose)
         ? referenceClosingPrice
         : null
-      : (referenceClosingPrice ?? latestReferencePriceBeforeEnd ?? persistedFallbackPriceBeforeEnd)
+      : needsCanonicalChainlinkClose
+        ? hasCanonicalChainlinkSnapshot
+          ? referenceClosingPrice
+          : null
+        : (referenceClosingPrice ?? latestReferencePriceBeforeEnd ?? persistedFallbackPriceBeforeEnd)
     : null
 
   const fallbackCurrentPrice = useMemo(() => {
@@ -478,23 +537,8 @@ function EventLiveSeriesChartContent({
       return finalPrice
     }
 
-    if (referenceSnapshot) {
-      const snapshotPrice = normalizeLiveChartPrice(
-        referenceSnapshot.latest_price ?? referenceSnapshot.closing_price ?? Number.NaN,
-        realtimeTopic,
-      )
-
-      if (typeof snapshotPrice === 'number' && Number.isFinite(snapshotPrice) && snapshotPrice > 0) {
-        return snapshotPrice
-      }
-    }
-
-    if (persistedFallbackPrice && Number.isFinite(persistedFallbackPrice.price) && persistedFallbackPrice.price > 0) {
-      return persistedFallbackPrice.price
-    }
-
-    return null
-  }, [finalPrice, isEventClosed, persistedFallbackPrice, realtimeTopic, referenceSnapshot])
+    return usesBinanceSpot ? null : resolveRecentPersistedLivePrice(persistedFallbackPrice, nowMs)
+  }, [finalPrice, isEventClosed, nowMs, persistedFallbackPrice, usesBinanceSpot])
 
   const tradingWindowMs = useMemo(() => {
     const configuredWindowMinutes = Number(config.active_window_minutes)
@@ -515,8 +559,8 @@ function EventLiveSeriesChartContent({
       return endTimestamp - tradingWindowMs
     }
 
-    if (startTimestamp != null && startTimestamp > 0 && startTimestamp < endTimestamp) {
-      return startTimestamp
+    if (liveSeriesStartTimestamp != null && liveSeriesStartTimestamp > 0 && liveSeriesStartTimestamp < endTimestamp) {
+      return liveSeriesStartTimestamp
     }
 
     const snapshotStart = Number(referenceSnapshot?.event_window_start_ms)
@@ -525,12 +569,15 @@ function EventLiveSeriesChartContent({
     }
 
     return endTimestamp - tradingWindowMs
-  }, [endTimestamp, referenceSnapshot?.event_window_start_ms, startTimestamp, tradingWindowMs])
+  }, [endTimestamp, liveSeriesStartTimestamp, referenceSnapshot?.event_window_start_ms, tradingWindowMs])
 
   const isTradingWindowActive = !isEventClosed && nowMs >= tradingWindowStartMs
   const liveSeriesEvent = useMemo(
-    () => findLiveSeriesEvent(seriesEvents, event.slug, nowMs, tradingWindowMs),
-    [event.slug, nowMs, seriesEvents, tradingWindowMs],
+    () =>
+      showLiveMarketLink && isEventClosed
+        ? findLiveSeriesEvent(seriesEvents, event.slug, nowMs, tradingWindowMs)
+        : null,
+    [event.slug, isEventClosed, nowMs, seriesEvents, showLiveMarketLink, tradingWindowMs],
   )
   const liveMarketHref =
     showLiveMarketLink && isEventClosed && liveSeriesEvent ? resolveEventPagePath(liveSeriesEvent) : null
@@ -543,13 +590,13 @@ function EventLiveSeriesChartContent({
         closingPrice: finalPrice,
         history: (referenceSnapshot?.price_history ?? []).map((point) => ({
           timestamp_ms: point.timestamp_ms,
-          price: normalizeReferencePrice(point.price, realtimeTopic) ?? Number.NaN,
+          price: normalizeReferencePrice(point.price, referenceTopic) ?? Number.NaN,
         })),
       }),
     [
       endTimestamp,
       finalPrice,
-      realtimeTopic,
+      referenceTopic,
       referenceOpeningPrice,
       referenceSnapshot?.price_history,
       tradingWindowStartMs,
@@ -561,7 +608,15 @@ function EventLiveSeriesChartContent({
   )
   const dataSource = useMemo(() => {
     if (!isEventClosed) {
-      return data.length > 0 ? data : liveFallbackData
+      return data.length > 0 ? data : resumedAtTimestamp == null ? liveFallbackData : []
+    }
+
+    if ((requiresCanonicalGoldClose || requiresCanonicalEquityClose) && !isFinitePositivePrice(finalPrice)) {
+      return []
+    }
+
+    if (usesBinanceSpot) {
+      return closedFallbackData
     }
 
     const preCloseData = data.filter((point) => {
@@ -574,7 +629,7 @@ function EventLiveSeriesChartContent({
     }
 
     if (!isFinitePositivePrice(finalPrice)) {
-      return requiresCanonicalBinanceClose ? [] : preCloseData
+      return needsCanonicalChainlinkClose ? [] : preCloseData
     }
 
     return [
@@ -591,7 +646,11 @@ function EventLiveSeriesChartContent({
     finalPrice,
     isEventClosed,
     liveFallbackData,
-    requiresCanonicalBinanceClose,
+    resumedAtTimestamp,
+    needsCanonicalChainlinkClose,
+    requiresCanonicalEquityClose,
+    requiresCanonicalGoldClose,
+    usesBinanceSpot,
   ])
 
   const renderData = useMemo(() => {
@@ -630,7 +689,11 @@ function EventLiveSeriesChartContent({
       const firstPoint = pointsWithinDomain[0]
       const firstPrice = firstPoint?.[SERIES_KEY]
 
-      if (typeof firstPrice === 'number' && Number.isFinite(firstPrice)) {
+      if (
+        typeof firstPrice === 'number' &&
+        Number.isFinite(firstPrice) &&
+        (resumedAtTimestamp == null || firstPoint.date.getTime() - domainStart <= 2_000)
+      ) {
         next = [
           {
             date: new Date(domainStart),
@@ -649,7 +712,8 @@ function EventLiveSeriesChartContent({
       typeof lastPrice === 'number' &&
       Number.isFinite(lastPrice) &&
       Number.isFinite(lastTimestamp) &&
-      chartNowMs > lastTimestamp
+      chartNowMs > lastTimestamp &&
+      (resumedAtTimestamp == null || chartNowMs - lastTimestamp <= 2_000)
     ) {
       next = [
         ...next,
@@ -661,7 +725,7 @@ function EventLiveSeriesChartContent({
     }
 
     return next
-  }, [chartNowMs, dataSource, isEventClosed, liveWindowMs, tradingWindowStartMs])
+  }, [chartNowMs, dataSource, isEventClosed, liveWindowMs, resumedAtTimestamp, tradingWindowStartMs])
 
   const lastPoint = renderData.at(-1)
   const rawRenderedPrice = lastPoint?.[SERIES_KEY]
@@ -672,7 +736,7 @@ function EventLiveSeriesChartContent({
     finalPrice,
     renderedPrice,
     fallbackCurrentPrice,
-    requiresCanonicalClose: requiresCanonicalBinanceClose,
+    requiresCanonicalClose: needsCanonicalChainlinkClose || requiresCanonicalGoldClose || requiresCanonicalEquityClose,
   })
   const resolvedBaselinePrice = referenceOpeningPrice
   const displayedBaselinePrice = resolveDisplayedLiveSeriesBaselinePrice({
@@ -731,10 +795,10 @@ function EventLiveSeriesChartContent({
     )
   }, [axisCurrentPrice, axisPriceDisplayDigits, dataSource, featuredChartLayout, idleRecovery, renderData])
   const axisInitializationPhase =
-    data.length > 0 ? 'realtime-ready' : dataSource.length > 0 ? 'reference-ready' : 'empty'
+    data.length > 0 ? 'realtime-ready' : dataSource.length > 0 ? `fallback-ready:${fallbackCurrentPrice}` : 'empty'
   const chartScopeKey = preserveSeriesContinuity
-    ? `${config.series_slug}:${config.topic}:${config.event_type}:${subscriptionSymbol}`
-    : `${event.id}:${realtimeTopic}:${subscriptionSymbol}`
+    ? `${config.series_slug}:${livePriceFeedKey(realtimeFeed)}:${subscriptionSymbol}`
+    : `${event.id}:${realtimeTopic}:${realtimeFeed.provider}:${realtimeFeed.window_seconds}:${subscriptionSymbol}`
   const axisValues = useStableLiveChartAxis(
     candidateAxisValues,
     `${chartScopeKey}:${axisInitializationPhase}:${idleRecoveryVersion}`,
@@ -894,7 +958,7 @@ function EventLiveSeriesChartContent({
       showSeriesControls ? (
         <EventSeriesPills
           currentEventSlug={event.slug}
-          isDailySeries={tradingWindowMs === 24 * 60 * 60 * 1000}
+          isDailySeries={isGoldDailySeries(config.series_slug) || tradingWindowMs === 24 * 60 * 60 * 1000}
           tradingWindowMs={tradingWindowMs}
           seriesEvents={seriesEvents}
           variant="live"
@@ -916,11 +980,21 @@ function EventLiveSeriesChartContent({
       <div className="min-h-96">
         {isLiveView ? (
           <div className="grid gap-1">
+            {feedUnavailable && (
+              <p role="status" className="text-sm text-muted-foreground">
+                {t('Live price unavailable for this market’s configured source or TWAP window. Contact the operator.')}
+              </p>
+            )}
+            {realtimeTopic === 'price.equity' && !isEventClosed && !feedUnavailable && marketStatus !== 'open' && (
+              <p role="status" className="text-sm text-muted-foreground">
+                {marketStatus === 'closed' ? t('Market closed') : t('Market status unavailable')}
+              </p>
+            )}
             <EventLiveSeriesChartHeader
               resolvedBaselinePrice={displayedBaselinePrice}
               headerPriceDisplayDigits={headerPriceDisplayDigits}
-              currentPrice={currentPrice}
-              delta={delta}
+              currentPrice={feedUnavailable ? null : currentPrice}
+              delta={feedUnavailable ? null : delta}
               deltaDisplayDigits={deltaDisplayDigits}
               liveColor={liveColor}
               shouldShowCountdown={shouldShowCountdown}

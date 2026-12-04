@@ -12,20 +12,153 @@ import {
   formatDateAtTimezone,
   formatTimeAtTimezone,
   getVisibleCountdownUnits,
-  isCanonicalBinanceDailySnapshot,
+  isCanonicalChainlinkCloseSnapshot,
+  isCanonicalEventBoundEquityCloseSnapshot,
+  isCanonicalGoldDailyCloseSnapshot,
+  isGoldDailySeries,
+  isGoldMarketSessionOpen,
   LIVE_PRICE_TRANSITION_MS,
+  LIVE_DATA_RETENTION_MS,
   MAX_POINTS,
-  POLYMARKET_CHAINLINK_TWAP_CUTOVER_MS,
-  requiresCanonicalBinanceDailyClose,
+  requiresCanonicalChainlinkClose,
+  resolveRecentPersistedLivePrice,
   resolveLiveChartPaddedDomainEnd,
   resolveDisplayedLiveSeriesBaselinePrice,
   resolveEventEndTimestamp,
   resolveLivePriceTransitionDuration,
   resolveLiveSeriesCountdown,
   resolveLiveSeriesDisplayPrice,
-  resolveLiveSeriesRealtimeTopic,
+  resolveLiveSeriesRealtimeFeed,
+  resolveLiveSeriesHistorySource,
+  resolveLiveSeriesReferenceStart,
+  resolveLiveSeriesStartTimestamp,
   SERIES_KEY,
 } from '@/app/[locale]/(platform)/event/[slug]/_utils/eventLiveSeriesChartUtils'
+
+describe('event-bound equity close', () => {
+  it('requires the exact closed HOOD event window and a confirmed close', () => {
+    const eventWindowStartTimestamp = Date.parse('2026-10-21T13:30:00Z')
+    const eventWindowEndTimestamp = Date.parse('2026-10-21T20:00:00Z')
+    const snapshot = {
+      series_slug: 'hood-daily-up-or-down',
+      instrument: 'HOOD',
+      interval: '1d' as const,
+      source: 'pyth' as const,
+      interval_ms: 86_400_000,
+      event_window_start_ms: eventWindowStartTimestamp,
+      event_window_end_ms: eventWindowEndTimestamp,
+      opening_price: 98.22531,
+      closing_price: 101.94,
+      latest_price: null,
+      latest_window_end_ms: null,
+      latest_source_timestamp_ms: null,
+      is_event_closed: true,
+    }
+    const request = {
+      snapshot,
+      snapshotStatus: 'ready' as const,
+      eventWindowStartTimestamp,
+      eventWindowEndTimestamp,
+      expectedInstrument: 'HOOD',
+    }
+    expect(isCanonicalEventBoundEquityCloseSnapshot(request)).toBe(true)
+    expect(
+      isCanonicalEventBoundEquityCloseSnapshot({ ...request, snapshot: { ...snapshot, closing_price: null } }),
+    ).toBe(false)
+    expect(
+      isCanonicalEventBoundEquityCloseSnapshot({
+        ...request,
+        snapshot: { ...snapshot, event_window_end_ms: eventWindowEndTimestamp + 1 },
+      }),
+    ).toBe(false)
+    expect(isCanonicalEventBoundEquityCloseSnapshot({ ...request, expectedInstrument: 'COIN' })).toBe(false)
+  })
+})
+
+describe('GOLD daily live session', () => {
+  it('accepts a final price only from the matching closed Pyth XAUUSD window', () => {
+    const eventWindowStartTimestamp = Date.parse('2026-10-21T13:30:00Z')
+    const eventWindowEndTimestamp = Date.parse('2026-10-21T21:00:00Z')
+    const snapshot = {
+      series_slug: 'gold-daily-up-or-down',
+      instrument: 'XAUUSD',
+      interval: '1d' as const,
+      source: 'pyth' as const,
+      interval_ms: 86_400_000,
+      event_window_start_ms: eventWindowStartTimestamp,
+      event_window_end_ms: eventWindowEndTimestamp,
+      opening_price: 4100,
+      closing_price: 4150,
+      latest_price: 4150,
+      latest_window_end_ms: eventWindowEndTimestamp,
+      latest_source_timestamp_ms: eventWindowEndTimestamp,
+      is_event_closed: true,
+    }
+    const request = {
+      snapshot,
+      snapshotStatus: 'ready' as const,
+      eventWindowStartTimestamp,
+      eventWindowEndTimestamp,
+    }
+
+    expect(isCanonicalGoldDailyCloseSnapshot(request)).toBe(true)
+    expect(isCanonicalGoldDailyCloseSnapshot({ ...request, snapshotStatus: 'unavailable' })).toBe(false)
+    expect(isCanonicalGoldDailyCloseSnapshot({ ...request, snapshot: { ...snapshot, source: 'binance' } })).toBe(false)
+    expect(isCanonicalGoldDailyCloseSnapshot({ ...request, snapshot: { ...snapshot, instrument: 'AAPL' } })).toBe(false)
+    expect(isCanonicalGoldDailyCloseSnapshot({ ...request, snapshot: { ...snapshot, interval: '5m' } })).toBe(false)
+    expect(isCanonicalGoldDailyCloseSnapshot({ ...request, snapshot: { ...snapshot, is_event_closed: false } })).toBe(
+      false,
+    )
+    expect(isCanonicalGoldDailyCloseSnapshot({ ...request, snapshot: { ...snapshot, closing_price: null } })).toBe(
+      false,
+    )
+    expect(isCanonicalGoldDailyCloseSnapshot({ ...request, eventWindowStartTimestamp: 0 })).toBe(false)
+    expect(isCanonicalGoldDailyCloseSnapshot({ ...request, eventWindowEndTimestamp: 0 })).toBe(false)
+  })
+
+  it('uses the 9:30–17:00 ET market window instead of the early event publication date', () => {
+    const eventEndTimestamp = Date.parse('2026-10-21T21:00:00Z')
+    expect(isGoldDailySeries('gold-daily-up-or-down')).toBe(true)
+    expect(
+      resolveLiveSeriesStartTimestamp({
+        seriesSlug: 'gold-daily-up-or-down',
+        eventStartTimestamp: Date.parse('2026-10-20T12:01:22Z'),
+        eventEndTimestamp,
+        activeWindowMinutes: 450,
+      }),
+    ).toBe(Date.parse('2026-10-21T13:30:00Z'))
+    expect(
+      resolveLiveSeriesStartTimestamp({
+        seriesSlug: 'aapl-daily-up-down',
+        eventStartTimestamp: 123,
+        eventEndTimestamp,
+        activeWindowMinutes: 390,
+      }),
+    ).toBe(123)
+  })
+
+  it('honors the GOLD event hours, weekend, and daylight saving time', () => {
+    expect(isGoldMarketSessionOpen(Date.parse('2026-10-21T13:29:00Z'))).toBe(false)
+    expect(isGoldMarketSessionOpen(Date.parse('2026-10-21T13:30:00Z'))).toBe(true)
+    expect(isGoldMarketSessionOpen(Date.parse('2026-10-21T20:59:00Z'))).toBe(true)
+    expect(isGoldMarketSessionOpen(Date.parse('2026-10-21T21:00:00Z'))).toBe(false)
+    expect(isGoldMarketSessionOpen(Date.parse('2026-10-23T20:59:00Z'))).toBe(true)
+    expect(isGoldMarketSessionOpen(Date.parse('2026-10-24T16:00:00Z'))).toBe(false)
+    expect(isGoldMarketSessionOpen(Date.parse('2026-10-26T13:30:00Z'))).toBe(true)
+    expect(isGoldMarketSessionOpen(Date.parse('2026-11-09T14:29:00Z'))).toBe(false)
+    expect(isGoldMarketSessionOpen(Date.parse('2026-11-09T14:30:00Z'))).toBe(true)
+  })
+
+  it('selects the next GOLD round only when its trading session begins', () => {
+    const next = createSeriesEvent({
+      slug: 'xauusd-up-or-down-on-october-22-2026',
+      end_date: '2026-10-22T21:00:00Z',
+    })
+    const currentSlug = 'xauusd-up-or-down-on-october-21-2026'
+    expect(findLiveSeriesEvent([next], currentSlug, Date.parse('2026-10-22T13:29:00Z'), 450 * 60_000)).toBeNull()
+    expect(findLiveSeriesEvent([next], currentSlug, Date.parse('2026-10-22T13:31:00Z'), 450 * 60_000)).toEqual(next)
+  })
+})
 
 describe('live series date labels', () => {
   it('formats resolution dates and times with the page locale', () => {
@@ -76,71 +209,105 @@ function readLivePrice(point: DataPoint) {
   return point[SERIES_KEY] as number
 }
 
-describe('resolveLiveSeriesRealtimeTopic', () => {
-  it('keeps legacy Chainlink markets on the spot topic before the cutover', () => {
+describe('resolveLiveSeriesRealtimeFeed', () => {
+  it.each(['BTC/USD', 'ETH/USDT', 'SOLUSD', 'XRP/USD', 'DOGE/USD', 'HYPE/USD', 'BNB/USD', 'ZEC/USD'])(
+    'uses Binance Spot without a TWAP window for %s',
+    (symbol) => {
+      expect(
+        resolveLiveSeriesRealtimeFeed({
+          topic: 'price.crypto.twap',
+          provider: 'chainlink',
+          window_seconds: 60,
+          symbol,
+        }),
+      ).toEqual({ topic: 'price.crypto', provider: 'binance', window_seconds: null })
+    },
+  )
+
+  it('also switches explicitly pinned Chainlink spot for a covered pair', () => {
     expect(
-      resolveLiveSeriesRealtimeTopic({
-        configuredTopic: 'crypto_prices_chainlink',
-        activeWindowMinutes: 5,
-        eventEndTimestamp: POLYMARKET_CHAINLINK_TWAP_CUTOVER_MS,
+      resolveLiveSeriesRealtimeFeed({
+        topic: 'price.crypto',
+        provider: 'chainlink',
+        window_seconds: null,
+        symbol: 'BTC/USD',
       }),
-    ).toBe('crypto_prices_chainlink')
+    ).toEqual({ topic: 'price.crypto', provider: 'binance', window_seconds: null })
   })
 
-  it('uses the 30-second TWAP for five-minute markets after the cutover', () => {
-    expect(
-      resolveLiveSeriesRealtimeTopic({
-        configuredTopic: 'crypto_prices_chainlink',
-        activeWindowMinutes: 5,
-        eventEndTimestamp: POLYMARKET_CHAINLINK_TWAP_CUTOVER_MS + 5 * 60 * 1000,
-      }),
-    ).toBe('crypto_prices_twap_thirty')
+  it.each([
+    { topic: 'price.crypto.twap', provider: 'chainlink', window_seconds: 30, symbol: 'BTC/USD' },
+    { topic: 'price.crypto.twap', provider: 'chainlink', window_seconds: 60, symbol: 'ALT/USD' },
+    { topic: 'price.crypto', provider: 'chainlink', window_seconds: null, symbol: 'BTC/USDC' },
+    { topic: 'price.crypto', provider: 'pyth', window_seconds: null, symbol: 'BTC/USD' },
+    { topic: 'price.crypto', provider: null, window_seconds: null, symbol: 'BTC/USD' },
+    { topic: 'price.equity', provider: 'pyth', window_seconds: null, symbol: 'XAUUSD' },
+    { topic: 'price.equity.twap', provider: 'chainlink', window_seconds: 60, symbol: 'EURUSD' },
+  ])('preserves uncovered or unrelated live subscriptions: %o', (config) => {
+    const { symbol: _symbol, ...expected } = config
+    expect(resolveLiveSeriesRealtimeFeed(config)).toEqual(expected)
   })
 
-  it('uses the actual market start when selecting the realtime feed', () => {
+  it('reads historical source from event resolution metadata rather than the new series feed', () => {
     expect(
-      resolveLiveSeriesRealtimeTopic({
-        configuredTopic: 'crypto_prices_chainlink',
-        activeWindowMinutes: 5,
-        eventStartTimestamp: POLYMARKET_CHAINLINK_TWAP_CUTOVER_MS - 1,
-        eventEndTimestamp: POLYMARKET_CHAINLINK_TWAP_CUTOVER_MS + 5 * 60 * 1000,
-      }),
-    ).toBe('crypto_prices_chainlink')
+      resolveLiveSeriesHistorySource(
+        [{ resolution_source_url: 'https://www.binance.com/en/trade/BTC_USDT' }] as any,
+        'chainlink',
+      ),
+    ).toBe('binance')
+    expect(resolveLiveSeriesHistorySource([{ resolution_source: 'Chainlink' }] as any, 'chainlink')).toBe('chainlink')
     expect(
-      resolveLiveSeriesRealtimeTopic({
-        configuredTopic: 'crypto_prices_chainlink',
-        activeWindowMinutes: 5,
-        eventStartTimestamp: POLYMARKET_CHAINLINK_TWAP_CUTOVER_MS,
-        eventEndTimestamp: POLYMARKET_CHAINLINK_TWAP_CUTOVER_MS + 10 * 60 * 1000,
-      }),
-    ).toBe('crypto_prices_twap_thirty')
+      resolveLiveSeriesHistorySource(
+        [{ resolution_source_url: 'https://data.chain.link/streams/btc-usd' }] as any,
+        'pyth',
+      ),
+    ).toBe('chainlink')
+    expect(resolveLiveSeriesHistorySource([], 'pyth')).toBe('pyth')
+  })
+  it('uses the API window start fallback when an event has no valid explicit start', () => {
+    const end = 1_800_000_000_000
+    expect(resolveLiveSeriesReferenceStart(null, end, 60)).toBe(end - 3_600_000)
+    expect(resolveLiveSeriesReferenceStart(end, end, 60)).toBe(end - 3_600_000)
+    expect(resolveLiveSeriesReferenceStart(end - 3_500_000, end, 60)).toBe(end - 3_500_000)
+  })
+  it('keeps the four-hour event close pending until its Chainlink mark arrives', () => {
+    const options = { topic: 'price.crypto.twap', activeWindowMinutes: 240 }
+    const classification = classifyLiveSeriesReference({ ...options, provider: 'chainlink' })
+    expect(classification).toBe('chainlink_four_hour')
+    expect(classifyLiveSeriesReference({ ...options, provider: 'binance' })).toBe('other')
+    const requiresCanonicalClose = requiresCanonicalChainlinkClose({
+      snapshot: null,
+      snapshotStatus: 'unavailable',
+      seriesClassification: classification,
+    })
+    expect(requiresCanonicalClose).toBe(true)
+    expect(isCanonicalChainlinkCloseSnapshot({ source: 'chainlink', interval: '4h' } as any)).toBe(true)
+    const display = { isEventClosed: true, renderedPrice: 90, fallbackCurrentPrice: 90, requiresCanonicalClose }
+    expect(resolveLiveSeriesDisplayPrice({ ...display, finalPrice: null })).toBeNull()
+    expect(resolveLiveSeriesDisplayPrice({ ...display, finalPrice: 105 })).toBe(105)
   })
 
-  it.each([15, 4 * 60])('uses the 60-second TWAP for %s-minute markets after the cutover', (minutes) => {
+  it('requires canonical hourly close even before the first response', () => {
+    const classification = classifyLiveSeriesReference({
+      topic: 'price.crypto.twap',
+      provider: 'chainlink',
+      activeWindowMinutes: 60,
+    })
+    expect(classification).toBe('chainlink_hourly')
     expect(
-      resolveLiveSeriesRealtimeTopic({
-        configuredTopic: 'crypto_prices_chainlink',
-        activeWindowMinutes: minutes,
-        eventEndTimestamp: POLYMARKET_CHAINLINK_TWAP_CUTOVER_MS + minutes * 60 * 1000,
+      requiresCanonicalChainlinkClose({
+        snapshot: null,
+        snapshotStatus: 'loading',
+        seriesClassification: classification,
       }),
-    ).toBe('crypto_prices_twap_sixty')
-  })
-
-  it('does not change unsupported cadences or unrelated topics', () => {
+    ).toBe(true)
     expect(
-      resolveLiveSeriesRealtimeTopic({
-        configuredTopic: 'crypto_prices_chainlink',
-        activeWindowMinutes: 60,
-        eventEndTimestamp: POLYMARKET_CHAINLINK_TWAP_CUTOVER_MS + 60 * 60 * 1000,
+      requiresCanonicalChainlinkClose({
+        snapshot: null,
+        snapshotStatus: 'unavailable',
+        seriesClassification: classification,
       }),
-    ).toBe('crypto_prices_chainlink')
-    expect(
-      resolveLiveSeriesRealtimeTopic({
-        configuredTopic: 'equity_prices',
-        activeWindowMinutes: 5,
-        eventEndTimestamp: POLYMARKET_CHAINLINK_TWAP_CUTOVER_MS + 5 * 60 * 1000,
-      }),
-    ).toBe('equity_prices')
+    ).toBe(true)
   })
 })
 
@@ -317,6 +484,16 @@ describe('event live series chart utils', () => {
   it('does not seed the live line without a valid fallback price', () => {
     expect(buildLiveSeriesFallbackData(null, Date.now())).toEqual([])
     expect(buildLiveSeriesFallbackData(0, Date.now())).toEqual([])
+  })
+
+  it('uses only a recent WebSocket price as a live fallback', () => {
+    const now = Date.parse('2026-10-27T19:38:00Z')
+    expect(resolveRecentPersistedLivePrice({ price: 80_732, timestamp: now - 1_000 }, now)).toBe(80_732)
+    expect(
+      resolveRecentPersistedLivePrice({ price: 80_811, timestamp: now - LIVE_DATA_RETENTION_MS - 1 }, now),
+    ).toBeNull()
+    expect(resolveRecentPersistedLivePrice({ price: 80_811, timestamp: now + 1 }, now)).toBeNull()
+    expect(resolveRecentPersistedLivePrice({ price: 80_811, timestamp: now - 1_000 }, 0)).toBeNull()
   })
 
   it('returns a zero countdown for the SSR clock sentinel', () => {
@@ -528,6 +705,13 @@ describe('event live series chart utils', () => {
           createSeriesEvent({ slug: 'ended', end_date: '2026-06-24T00:05:00.000Z' }),
           createSeriesEvent({ slug: 'future', end_date: '2026-06-24T00:20:01.000Z' }),
           createSeriesEvent({ slug: 'draft', status: 'draft', end_date: '2026-06-24T00:10:00.000Z' }),
+          createSeriesEvent({ slug: 'archived', status: 'archived', end_date: '2026-06-24T00:10:00.000Z' }),
+          createSeriesEvent({
+            slug: 'resolved-with-stale-active-status',
+            status: 'active',
+            resolved_at: '2026-06-24T00:04:00.000Z',
+            end_date: '2026-06-24T00:10:00.000Z',
+          }),
         ],
         currentSlug,
         nowTimestamp,
@@ -636,12 +820,12 @@ describe('event live series chart utils', () => {
     ).toBe(103)
   })
 
-  it('requires a canonical close for confirmed daily Binance snapshots', () => {
+  it('requires a canonical close for confirmed daily Chainlink snapshots', () => {
     const snapshot = {
       series_slug: 'btc-up-or-down-daily',
       instrument: 'BTC/USD',
       interval: '1d' as const,
-      source: 'binance' as const,
+      source: 'chainlink' as const,
       interval_ms: 86_400_000,
       event_window_start_ms: 100,
       event_window_end_ms: 200,
@@ -653,53 +837,54 @@ describe('event live series chart utils', () => {
       is_event_closed: true,
     }
 
-    expect(isCanonicalBinanceDailySnapshot(snapshot)).toBe(true)
+    expect(isCanonicalChainlinkCloseSnapshot(snapshot)).toBe(true)
     expect(
-      requiresCanonicalBinanceDailyClose({
+      requiresCanonicalChainlinkClose({
         snapshot,
         snapshotStatus: 'ready',
-        seriesClassification: 'binance_daily',
+        seriesClassification: 'chainlink_daily',
       }),
     ).toBe(true)
     expect(
-      requiresCanonicalBinanceDailyClose({
+      requiresCanonicalChainlinkClose({
         snapshot: { ...snapshot, interval: '5m' },
         snapshotStatus: 'ready',
         seriesClassification: 'other',
       }),
     ).toBe(false)
     expect(
-      requiresCanonicalBinanceDailyClose({
-        snapshot: { ...snapshot, source: 'chainlink' },
+      requiresCanonicalChainlinkClose({
+        snapshot: { ...snapshot, source: 'binance' },
         snapshotStatus: 'ready',
         seriesClassification: 'other',
       }),
     ).toBe(false)
   })
 
-  it('keeps an expected Binance daily close canonical while its snapshot is unavailable', () => {
+  it('keeps an expected Chainlink daily close canonical while its snapshot is unavailable', () => {
     expect(
       classifyLiveSeriesReference({
-        topic: 'crypto_prices_chainlink',
+        provider: 'chainlink',
+        topic: 'price.crypto.twap',
         activeWindowMinutes: 1440,
       }),
-    ).toBe('binance_daily')
+    ).toBe('chainlink_daily')
     expect(
-      requiresCanonicalBinanceDailyClose({
+      requiresCanonicalChainlinkClose({
         snapshot: null,
         snapshotStatus: 'loading',
-        seriesClassification: 'binance_daily',
+        seriesClassification: 'chainlink_daily',
       }),
     ).toBe(true)
     expect(
-      requiresCanonicalBinanceDailyClose({
+      requiresCanonicalChainlinkClose({
         snapshot: null,
         snapshotStatus: 'unavailable',
-        seriesClassification: 'binance_daily',
+        seriesClassification: 'chainlink_daily',
       }),
     ).toBe(true)
     expect(
-      requiresCanonicalBinanceDailyClose({
+      requiresCanonicalChainlinkClose({
         snapshot: {
           series_slug: 'btc-up-or-down-daily',
           instrument: 'BTC/USD',
@@ -716,21 +901,23 @@ describe('event live series chart utils', () => {
           is_event_closed: true,
         },
         snapshotStatus: 'ready',
-        seriesClassification: 'binance_daily',
+        seriesClassification: 'chainlink_daily',
       }),
     ).toBe(true)
   })
 
-  it('does not classify intraday crypto or daily equities as Binance daily series', () => {
+  it('distinguishes hourly crypto from daily equities', () => {
     expect(
       classifyLiveSeriesReference({
-        topic: 'crypto_prices_chainlink',
+        provider: 'chainlink',
+        topic: 'price.crypto.twap',
         activeWindowMinutes: 60,
       }),
-    ).toBe('other')
+    ).toBe('chainlink_hourly')
     expect(
       classifyLiveSeriesReference({
-        topic: 'equity_prices',
+        provider: 'pyth',
+        topic: 'price.equity',
         activeWindowMinutes: 390,
       }),
     ).toBe('other')

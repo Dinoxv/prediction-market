@@ -106,8 +106,17 @@ function selectMostRecentRowAtOrBefore(rows: PriceReferenceHistoryRow[], targetM
   return rows.find((row) => row.window_end_ms <= targetMs) ?? null
 }
 
-function selectClosingRow(rows: PriceReferenceHistoryRow[], targetMs: number, source: Source, interval: Interval) {
-  if (source === 'binance' && interval === '1d') {
+function selectClosingRow(
+  rows: PriceReferenceHistoryRow[],
+  targetMs: number,
+  source: Source,
+  interval: Interval,
+  seriesSlug: string,
+) {
+  if (
+    (source === 'chainlink' && (interval === '1h' || interval === '4h')) ||
+    (interval === '1d' && (source === 'binance' || source === 'chainlink' || seriesSlug === 'gold-daily-up-or-down'))
+  ) {
     return rows.find((row) => row.window_end_ms === targetMs) ?? null
   }
 
@@ -172,7 +181,12 @@ async function getSeriesMapBySlug() {
 
 export async function GET(request: Request) {
   const { searchParams } = new URL(request.url)
+  const sourceParam = searchParams.get('source')?.trim()
+  if (sourceParam != null && sourceParam !== 'binance' && sourceParam !== 'chainlink' && sourceParam !== 'pyth') {
+    return NextResponse.json({ error: 'Unsupported source' }, { status: 400 })
+  }
   const seriesSlugParam = searchParams.get('seriesSlug')?.trim() ?? ''
+  const eventSlugParam = searchParams.get('eventSlug')?.trim().toLowerCase() ?? ''
   const eventStartMsParam = searchParams.get('eventStartMs')?.trim() ?? ''
   const eventEndMsParam = searchParams.get('eventEndMs')?.trim() ?? ''
   const activeWindowMinutesParam = searchParams.get('activeWindowMinutes')?.trim() ?? ''
@@ -192,7 +206,8 @@ export async function GET(request: Request) {
   try {
     const normalizedSeriesSlug = seriesSlugParam.toLowerCase()
     const seriesMapBySlug = await getSeriesMapBySlug()
-    const seriesEntry = seriesMapBySlug.get(normalizedSeriesSlug)
+    const mappedSeries = seriesMapBySlug.get(normalizedSeriesSlug)
+    const seriesEntry = mappedSeries ? { ...mappedSeries, source: sourceParam ?? mappedSeries.source } : undefined
 
     if (!seriesEntry) {
       return NextResponse.json(
@@ -216,15 +231,25 @@ export async function GET(request: Request) {
     // Daily markets should use a finer candle for "start of window" so baseline matches real market time.
     const openingPreferredInterval: Interval = seriesEntry.interval === '1d' ? '5m' : seriesEntry.interval
     const openingPreferredIntervalMs = intervalToMs(openingPreferredInterval)
-    const openingHistoryTargetMs = alignWindowEnd(eventWindowStartMs, openingPreferredIntervalMs)
-    const closingHistoryTargetMs = alignWindowEnd(eventWindowEndMs, intervalMs)
+    const isChainlinkFourHour = seriesEntry.source === 'chainlink' && seriesEntry.interval === '4h'
+    const openingHistoryTargetMs = isChainlinkFourHour
+      ? eventWindowStartMs
+      : alignWindowEnd(eventWindowStartMs, openingPreferredIntervalMs)
+    const isChainlinkDaily = seriesEntry.source === 'chainlink' && seriesEntry.interval === '1d'
+    const closingHistoryTargetMs =
+      seriesEntry.source === 'chainlink' && (seriesEntry.interval === '1h' || isChainlinkFourHour || isChainlinkDaily)
+        ? eventWindowEndMs
+        : alignWindowEnd(eventWindowEndMs, intervalMs)
     const shouldFetchOpeningFallback = openingPreferredInterval !== seriesEntry.interval
     const openingFallbackTargetMs = shouldFetchOpeningFallback
-      ? alignWindowEnd(eventWindowStartMs, intervalMs)
+      ? isChainlinkDaily
+        ? eventWindowStartMs
+        : alignWindowEnd(eventWindowStartMs, intervalMs)
       : openingHistoryTargetMs
 
     const openingHistoryParams = new URLSearchParams({
       instrument: seriesEntry.instrument,
+      source: seriesEntry.source,
       interval: openingPreferredInterval,
       from: String(Math.max(0, openingHistoryTargetMs - openingPreferredIntervalMs * 24)),
       to: String(openingHistoryTargetMs),
@@ -233,6 +258,7 @@ export async function GET(request: Request) {
 
     const openingFallbackParams = new URLSearchParams({
       instrument: seriesEntry.instrument,
+      source: seriesEntry.source,
       interval: seriesEntry.interval,
       from: String(Math.max(0, openingFallbackTargetMs - intervalMs * 6)),
       to: String(openingFallbackTargetMs),
@@ -241,6 +267,7 @@ export async function GET(request: Request) {
 
     const closingHistoryParams = new URLSearchParams({
       instrument: seriesEntry.instrument,
+      source: seriesEntry.source,
       interval: seriesEntry.interval,
       from: String(Math.max(0, closingHistoryTargetMs - intervalMs * 4)),
       to: String(closingHistoryTargetMs),
@@ -250,6 +277,7 @@ export async function GET(request: Request) {
     const chartHistoryIntervalMs = intervalToMs(chartHistoryInterval)
     const chartHistoryParams = new URLSearchParams({
       instrument: seriesEntry.instrument,
+      source: seriesEntry.source,
       interval: chartHistoryInterval,
       from: String(eventWindowStartMs),
       to: String(eventWindowEndMs),
@@ -316,16 +344,29 @@ export async function GET(request: Request) {
       seriesEntry.source,
     )
 
-    const openingRow =
-      openingHistoryRows.find((row) => row.window_end_ms === openingHistoryTargetMs) ??
-      openingFallbackRows.find((row) => row.window_end_ms === openingFallbackTargetMs) ??
-      null
-    const windowRow = selectClosingRow(
-      closingHistoryRows,
-      closingHistoryTargetMs,
-      seriesEntry.source,
-      seriesEntry.interval,
-    )
+    const isGoldDailySeries = normalizedSeriesSlug === 'gold-daily-up-or-down'
+    const isEventBoundEquity =
+      normalizedSeriesSlug === 'hood-daily-up-or-down' || normalizedSeriesSlug === 'coin-daily-up-or-down'
+    const openingRow = isEventBoundEquity
+      ? (openingFallbackRows.find((row) => row.source_ref === `polymarket-price-to-beat:${eventSlugParam}`) ?? null)
+      : isGoldDailySeries
+        ? (openingFallbackRows.find((row) => row.source_timestamp_ms < eventWindowStartMs) ?? null)
+        : (openingHistoryRows.find((row) => row.window_end_ms === openingHistoryTargetMs) ??
+          openingFallbackRows.find((row) => row.window_end_ms === openingFallbackTargetMs) ??
+          null)
+    const windowRow = isEventBoundEquity
+      ? (closingHistoryRows.find(
+          (row) =>
+            row.source_ref?.startsWith('polymarket-price-to-beat:') &&
+            Math.abs(row.source_timestamp_ms - eventWindowEndMs) <= 5 * 60 * 1000,
+        ) ?? null)
+      : selectClosingRow(
+          closingHistoryRows,
+          closingHistoryTargetMs,
+          seriesEntry.source,
+          seriesEntry.interval,
+          normalizedSeriesSlug,
+        )
 
     const openingFromHistory = toFiniteNumber(openingRow?.settlement_price)
     const openingFromLatestPreferred = (() => {
@@ -333,7 +374,9 @@ export async function GET(request: Request) {
         return null
       }
       if (
-        eventWindowStartMs >= latestOpeningMarket.next_window.window_start_ms &&
+        (isChainlinkFourHour
+          ? eventWindowStartMs === latestOpeningMarket.next_window.window_start_ms
+          : eventWindowStartMs >= latestOpeningMarket.next_window.window_start_ms) &&
         eventWindowStartMs < latestOpeningMarket.next_window.window_end_ms
       ) {
         return toFiniteNumber(latestOpeningMarket.next_window.opening_reference_price)
@@ -345,7 +388,9 @@ export async function GET(request: Request) {
         return null
       }
       if (
-        eventWindowStartMs >= latestMarket.next_window.window_start_ms &&
+        (isChainlinkFourHour
+          ? eventWindowStartMs === latestMarket.next_window.window_start_ms
+          : eventWindowStartMs >= latestMarket.next_window.window_start_ms) &&
         eventWindowStartMs < latestMarket.next_window.window_end_ms
       ) {
         return toFiniteNumber(latestMarket.next_window.opening_reference_price)
@@ -353,11 +398,18 @@ export async function GET(request: Request) {
       return null
     })()
 
-    const openingPrice = openingFromHistory ?? openingFromLatestPreferred ?? openingFromLatestFallback
+    const openingPrice =
+      isGoldDailySeries || isEventBoundEquity
+        ? openingFromHistory
+        : (openingFromHistory ?? openingFromLatestPreferred ?? openingFromLatestFallback)
     const closingPrice = toFiniteNumber(windowRow?.settlement_price)
-    const latestPrice = toFiniteNumber(latestMarket?.last_final?.price)
-    const latestWindowEndMs = toFiniteNumber(latestMarket?.last_final?.window_end_ms)
-    const latestSourceTimestampMs = toFiniteNumber(latestMarket?.last_final?.source_timestamp_ms)
+    const latestRow =
+      isEventBoundEquity && (isEventClosed || latestMarket?.last_final?.source_ref !== openingRow?.source_ref)
+        ? null
+        : latestMarket?.last_final
+    const latestPrice = toFiniteNumber(latestRow?.price)
+    const latestWindowEndMs = toFiniteNumber(latestRow?.window_end_ms)
+    const latestSourceTimestampMs = toFiniteNumber(latestRow?.source_timestamp_ms)
     const priceHistory = chartHistoryRows
       .filter((row) => row.window_end_ms > eventWindowStartMs && row.window_end_ms < eventWindowEndMs)
       .map((row) => ({
