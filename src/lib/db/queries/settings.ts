@@ -9,6 +9,7 @@ import { hasDatabaseEnv } from '@/lib/db/env'
 import { upsertTermsOfServiceTranslationsInTransaction } from '@/lib/db/queries/terms-of-service'
 import { settings } from '@/lib/db/schema/settings/tables'
 import { runQuery } from '@/lib/db/utils/run-query'
+import { toRequiredIsoString } from '@/lib/db/utils/timestamp'
 import { db } from '@/lib/drizzle'
 
 type SettingsMap = Record<string, Record<string, { value: string; updated_at: string }>>
@@ -17,39 +18,26 @@ async function getCachedSettings(): Promise<QueryResult<SettingsMap>> {
   'use cache'
   cacheTag(cacheTags.settings)
 
-  const result = await runQuery(async () => {
-    try {
-      const data = await db
-        .select({
-          group: settings.group,
-          key: settings.key,
-          value: settings.value,
-          updated_at: settings.updated_at,
-        })
-        .from(settings)
+  const data = await db
+    .select({
+      group: settings.group,
+      key: settings.key,
+      value: settings.value,
+      updated_at: settings.updated_at,
+    })
+    .from(settings)
 
-      const settingsByGroup: SettingsMap = {}
-
-      for (const setting of data) {
-        settingsByGroup[setting.group] ??= {}
-        settingsByGroup[setting.group][setting.key] = {
-          value: setting.value,
-          updated_at: setting.updated_at.toISOString(),
-        }
-      }
-
-      return { data: settingsByGroup, error: null }
-    } catch {
-      return { data: null, error: 'Failed to fetch settings.' }
+  const settingsByGroup: SettingsMap = {}
+  for (const setting of data) {
+    settingsByGroup[setting.group] ??= {}
+    settingsByGroup[setting.group][setting.key] = {
+      value: setting.value,
+      updated_at: toRequiredIsoString(setting.updated_at),
     }
-  })
-
-  if (result.error) {
-    cacheLife('default')
-  } else {
-    cacheLife('max')
   }
-  return result
+
+  cacheLife('max')
+  return { data: settingsByGroup, error: null }
 }
 
 export const SettingsRepository = {
@@ -58,7 +46,8 @@ export const SettingsRepository = {
       return { data: null, error: 'Database env vars are not configured.' }
     }
 
-    return getCachedSettings()
+    const result = await runQuery(getCachedSettings, 'getSettings')
+    return result.error ? { data: null, error: 'Failed to fetch settings.' } : result
   },
 
   async updateSettings(
@@ -86,7 +75,7 @@ export const SettingsRepository = {
       updateTag(cacheTags.settings)
 
       return { data, error: null }
-    })
+    }, 'updateSettings')
   },
 
   async updateSettingsWithTermsOfService(
@@ -126,7 +115,7 @@ export const SettingsRepository = {
       }
 
       return { data, error: null }
-    })
+    }, 'updateSettingsWithTermsOfService')
   },
 
   async updateSettingMaxValue(setting: {
@@ -149,7 +138,7 @@ export const SettingsRepository = {
       updateTag(cacheTags.settings)
 
       return { data: rows[0] ?? null, error: null }
-    })
+    }, 'updateSettingMaxValue')
   },
 
   async upsertSettingsWithUpdatedAt(
@@ -182,7 +171,7 @@ export const SettingsRepository = {
       updateTag(cacheTags.settings)
 
       return { data, error: null }
-    })
+    }, 'upsertSettingsWithUpdatedAt')
   },
 
   async touchSettings(
@@ -220,7 +209,7 @@ export const SettingsRepository = {
       updateTag(cacheTags.settings)
 
       return { data, error: null }
-    })
+    }, 'touchSettings')
   },
 
   async deleteSettings(
@@ -256,6 +245,6 @@ export const SettingsRepository = {
       updateTag(cacheTags.settings)
 
       return { data, error: null }
-    })
+    }, 'deleteSettings')
   },
 }

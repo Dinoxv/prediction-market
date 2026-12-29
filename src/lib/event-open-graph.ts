@@ -95,7 +95,7 @@ export function buildEventPageUrl({
   marketSlug,
   route,
 }: BuildEventPageMetadataOptions & {
-  route: Awaited<ReturnType<typeof loadEventPageShellData>>['route']
+  route: Omit<NonNullable<Awaited<ReturnType<typeof loadEventPageShellData>>['route']>, 'id' | 'title'> | null
 }) {
   const resolvedRoute = route ?? {
     slug: eventSlug,
@@ -119,10 +119,16 @@ export async function buildEventPageMetadata({
   locale,
   marketSlug,
 }: BuildEventPageMetadataOptions): Promise<Metadata> {
-  const shellData = await loadEventPageShellData(eventSlug, locale)
+  const shellData = await loadEventPageShellData(eventSlug, locale, marketSlug?.trim() || undefined)
   const title = shellData.title
 
-  if (!title) {
+  if (
+    !title ||
+    !shellData.route ||
+    (marketSlug &&
+      shellData.route.market_exists !== true &&
+      !isRedundantSettledUpDownMarket(shellData.route, marketSlug))
+  ) {
     notFound()
   }
 

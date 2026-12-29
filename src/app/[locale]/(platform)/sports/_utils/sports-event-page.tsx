@@ -1,6 +1,7 @@
 import type { Metadata } from 'next'
 
 import { notFound } from 'next/navigation'
+import { cache } from 'react'
 
 import type { SportsVertical } from '@/lib/sports-vertical'
 
@@ -58,11 +59,7 @@ function assertValidSportsEventPageParams({
   }
 }
 
-async function resolveCanonicalSportsEventSlug({
-  sport,
-  league,
-  event,
-}: Pick<SportsVerticalEventPageParams, 'sport' | 'league' | 'event'>) {
+const resolveCanonicalSportsEventSlug = cache(async (sport: string, event: string, league?: string) => {
   assertValidSportsEventPageParams({ sport, league, event })
 
   const canonicalEventSlug = await resolveCanonicalEventSlugFromSportsPath(sport, event, league)
@@ -71,7 +68,7 @@ async function resolveCanonicalSportsEventSlug({
   }
 
   return canonicalEventSlug
-}
+})
 
 function isSameSportsGame(
   left: ReturnType<typeof buildSportsGamesCards>[number],
@@ -99,7 +96,7 @@ export async function generateSportsVerticalEventMetadata({
   }
 
   return await buildEventPageMetadata({
-    eventSlug: await resolveCanonicalSportsEventSlug({ sport, league, event }),
+    eventSlug: await resolveCanonicalSportsEventSlug(sport, event, league),
     locale,
   })
 }
@@ -115,7 +112,7 @@ export async function renderSportsVerticalEventPage({
     return null
   }
 
-  const canonicalEventSlug = await resolveCanonicalSportsEventSlug({ sport, league, event })
+  const canonicalEventSlug = await resolveCanonicalSportsEventSlug(sport, event, league)
   const eventRoute = await getEventRouteBySlug(canonicalEventSlug)
   if (!eventRoute) {
     notFound()
@@ -133,11 +130,14 @@ export async function renderSportsVerticalEventPage({
     })
   }
 
-  const [{ data: groupedEvents }, { data: canonicalSportSlug }] = await Promise.all([
+  const [{ data: groupedEvents, error: groupedError }, { data: canonicalSportSlug }] = await Promise.all([
     EventRepository.getSportsEventGroupBySlug(canonicalEventSlug, '', resolvedLocale),
     SportsMenuRepository.resolveCanonicalSlugByAlias(sport),
   ])
 
+  if (groupedError) {
+    throw new Error('Failed to load sports event group')
+  }
   const cardGroups = buildSportsGamesCardGroups(groupedEvents ?? [])
   const targetGroup = cardGroups[0] ?? null
   const targetCard = targetGroup?.primaryCard ?? null
@@ -198,7 +198,7 @@ export async function generateSportsVerticalEventMarketMetadata({
   }
 
   return await buildEventPageMetadata({
-    eventSlug: await resolveCanonicalSportsEventSlug({ sport, league, event }),
+    eventSlug: await resolveCanonicalSportsEventSlug(sport, event, league),
     locale,
     marketSlug: market,
   })
@@ -216,7 +216,7 @@ export async function renderSportsVerticalEventMarketPage({
     return null
   }
 
-  const canonicalEventSlug = await resolveCanonicalSportsEventSlug({ sport, league, event })
+  const canonicalEventSlug = await resolveCanonicalSportsEventSlug(sport, event, league)
   const eventRoute = await getEventRouteBySlug(canonicalEventSlug)
   if (!eventRoute) {
     notFound()
@@ -234,10 +234,13 @@ export async function renderSportsVerticalEventMarketPage({
     })
   }
 
-  const [{ data: groupedEvents }, { data: canonicalSportSlug }] = await Promise.all([
+  const [{ data: groupedEvents, error: groupedError }, { data: canonicalSportSlug }] = await Promise.all([
     EventRepository.getSportsEventGroupBySlug(canonicalEventSlug, '', resolvedLocale),
     SportsMenuRepository.resolveCanonicalSlugByAlias(sport),
   ])
+  if (groupedError) {
+    throw new Error('Failed to load sports event group')
+  }
   const cardGroups = buildSportsGamesCardGroups(groupedEvents ?? [])
   const targetGroup = cardGroups[0] ?? null
   const targetCard = targetGroup?.primaryCard ?? null
@@ -245,6 +248,10 @@ export async function renderSportsVerticalEventMarketPage({
     notFound()
   }
   const allMarkets = mergeSportsGamesCardMarkets(targetGroup.marketViewCards.map((view) => view.card))
+
+  if (!groupedEvents?.some((candidateEvent) => candidateEvent.markets.some((candidate) => candidate.slug === market))) {
+    notFound()
+  }
 
   const resolvedSportSlug = canonicalSportSlug || targetCard.event.sports_sport_slug || sport
   const [{ data: layoutData }, { data: relatedEventsResult }, runtimeTheme, marketContextSettings] = await Promise.all([
